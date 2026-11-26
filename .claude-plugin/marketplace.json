@@ -1,0 +1,24 @@
+{
+  "name": "claude-mod-term-images",
+  "owner": {
+    "name": "recih"
+  },
+  "plugins": [
+    {
+      "name": "term-images",
+      "source": "./",
+      "description": "Shows a session's images in the terminal: pasted images above the prompt before sending, and images in the transcript",
+      "category": "productivity",
+      "tags": [
+        "images",
+        "paste",
+        "preview",
+        "terminal",
+        "mod"
+      ]
+    }
+  ],
+  "metadata": {
+    "description": "Claude Code mods for seeing images in the terminal"
+  }
+}

@@ -1,0 +1,785 @@
+import { atom, read, update } from 'claude-code'
+import type { Elements, EngineInterface, ImageSource, Register, RenderElement, RenderViewport } from 'claude-code'
+
+import type { TermImagesDraft, TermImagesFormat, TermImagesMode, TermImagesPicture } from '../types'
+import { decodedSize, fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, pngSize, toCells } from './pixels'
+import type { Box, Size } from './pixels'
+
+type Mode = 'image' | 'blocks' | 'off'
+type Found = { id: string; picture: TermImagesPicture }
+type Png = Size & { data: string }
+type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number }
+
+const modeOverride = atom({ plugin: 'term-images', key: 'mode' } as const, null)
+const imageless = atom({ plugin: 'term-images', key: 'imageless' } as const, null)
+const promptPictures = { plugin: 'term-images', key: 'prompt' } as const
+const fileless = atom({ plugin: 'term-images', key: 'fileless' } as const, null)
+const drafts = atom({ plugin: 'term-images', key: 'drafts' } as const, [])
+
+/** What an `Image` source takes as bytes. */
+const MAX_PNG_BYTES = 2 * 1024 * 1024
+/** What one drawing may carry in Image sources, all of them together. */
+const TREE_IMAGE_BYTES = 2 * 1024 * 1024
+/** About what a terminal cell spans on a Retina screen: the pixels a box needs. */
+const CELL_PIXELS = { width: 20, height: 40 }
+/** How many converted pictures stay in memory. */
+const CACHE_ENTRIES = 32
+const MODES: readonly TermImagesMode[] = ['auto', 'image', 'blocks', 'off']
+
+// base64 on stdin -> converted picture as base64 on stdout.
+// $1 png|bmp; png: $2 the longest side (0 keeps it); bmp: $2 x $3 exactly.
+const CONVERT = `set -e
+d=$(mktemp -d "\${TMPDIR:-/tmp}/term-images.XXXXXX"); trap 'rm -rf "$d"' EXIT
+base64 -d > "$d/in" 2>/dev/null || base64 -D > "$d/in"
+if command -v sips >/dev/null 2>&1; then
+  if [ "$1" = png ]; then
+    if [ "$2" -gt 0 ]; then sips -s format png -Z "$2" "$d/in" --out "$d/out" >/dev/null
+    else sips -s format png "$d/in" --out "$d/out" >/dev/null; fi
+  else sips -s format bmp -z "$3" "$2" "$d/in" --out "$d/out" >/dev/null; fi
+elif command -v magick >/dev/null 2>&1; then
+  if [ "$1" = png ]; then
+    if [ "$2" -gt 0 ]; then magick "$d/in[0]" -resize "$2x$2>" "png:$d/out"
+    else magick "$d/in[0]" "png:$d/out"; fi
+  else magick "$d/in[0]" -resize "$2x$3!" -alpha on "BMP3:$d/out"; fi
+else echo "neither sips nor ImageMagick is installed" >&2; exit 3; fi
+base64 < "$d/out" | tr -d '\\n'`
+
+/** How often the prompt box is read for `[Image #N]` tags: a paste raises no `prompt.edit`. */
+const DRAFT_POLL_MS = 200
+/** Polls a tag's file is looked for (it lands a moment after the tag) before its tile says so. */
+const DRAFT_LOOKS = 25
+const FORMATS: readonly TermImagesFormat[] = ['png', 'jpg', 'gif', 'webp']
+const MEDIA_TYPES: Record<TermImagesFormat, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+}
+
+// The transcript lines that hold row $1 of session $2 (for a resumed session,
+// whose rows were loaded rather than appended).
+const FIND_ROW = `for f in "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$2".jsonl; do
+  [ -f "$f" ] && grep -F "\\"uuid\\":\\"$1" "$f" && exit 0
+done
+exit 1`
+
+let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64 }
+let detected: Promise<'image' | 'blocks'> | undefined
+const heldPrompts = new Map<string, TermImagesPicture[]>()
+const transcriptPrompts = new Map<string, Promise<TermImagesPicture[]>>()
+const pngs = new Map<string, Promise<Png | null>>()
+const rasters = new Map<string, Promise<string | null>>()
+const scaledPngs = new Map<string, Promise<Png | null>>()
+/** Lines already written to the debug log, so a redraw does not repeat them. */
+const traced = new Set<string>()
+const probed = new Set<string>()
+let isCheckingDraft = false
+/** Where Claude Code caches this session's pasted images, once found. */
+let imagesAt: { session: string; dir: string } | undefined
+/** The tags last put in `drafts`, so an unchanged draft writes nothing. */
+let shownDraft: string | undefined
+let lookingFor: string | undefined
+let draftLooks = 0
+const draftSizes = new Map<string, TermImagesDraft['size']>()
+const draftBytes = new Map<string, Promise<TermImagesPicture | null>>()
+
+export const register: Register = (on, options) => {
+  config = {
+    mode: MODES.find(one => one === options.mode) ?? 'auto',
+    maxRows: positive(options.maxRows, 16),
+    maxColumns: positive(options.maxColumns, 64),
+  }
+
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'term-images',
+      description: 'Inline images in the transcript: on, off, image, blocks, auto, status',
+    })
+    $.clock.every(DRAFT_POLL_MS, () => void checkDraft($))
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'term-images' }, async ($, e) => {
+    const word = e.args.trim().toLowerCase()
+    const chosen: TermImagesMode | null | undefined =
+      word === 'on' ? 'auto' : MODES.find(one => one === word)
+    if (chosen !== undefined) {
+      await update($, modeOverride, () => chosen)
+    } else if (word !== '' && word !== 'status') {
+      return { text: `Unknown: ${word}. Use on, off, image, blocks, auto or status.` }
+    }
+    const mode = await modeFor($)
+    const why = await read($, imageless)
+    const how =
+      mode === 'image'
+        ? 'kitty graphics (Ghostty, kitty)'
+        : mode === 'blocks'
+          ? 'half-block colour cells'
+          : 'off'
+    const fallback =
+      mode === 'blocks' && why !== null
+        ? `\nClaude Code draws no kitty images in this terminal (${why}). Started with CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 it does.`
+        : ''
+
+    return { text: `Inline images: ${how}.${fallback}` }
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    if ((await read($, drafts)).length > 0) {
+      await update($, drafts, () => [])
+    }
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.hasSurvey) {
+      return next(e)
+    }
+    const list = await read($, drafts)
+    const mode = list.length === 0 ? 'off' : await modeFor($)
+    if (mode === 'off') {
+      return next(e)
+    }
+    const ui = $.ui.resolve(e)
+    const { Box, Text } = ui
+    const engine = await next(e)
+    const boxes = fitTiles(list.map(one => one.size), e.props.maxRows, e.props.bodyColumns)
+    const isFileless = (await read($, fileless)) !== null
+    // A file the terminal reads costs the drawing nothing; bytes share its budget.
+    const share = list.filter(one => !isFileDrawn(one, mode, isFileless)).length
+    const tiles = await Promise.all(
+      list.map(async (one, i) => (
+        <Box flexDirection="column" alignItems="center" borderStyle="round" borderDimColor>
+          {await draftPicture($, ui, e.requestId, one, boxes[i] ?? { columns: 4, rows: 1 }, mode, isFileless, share, e.viewport)}
+          <Text dimColor>#{one.n}</Text>
+        </Box>
+      )),
+    )
+
+    return (
+      <Box flexDirection="column">
+        {engine}
+        <Box flexDirection="row" columnGap={1}>
+          {tiles}
+        </Box>
+      </Box>
+    )
+  })
+
+  // A pasted image is a block of the user row as it is appended; keep it by
+  // the row's uuid before the row is stored, so its first drawing has it.
+  on('session.append', async ($, e, next) => {
+    if (e.message.role === 'user') {
+      const pictures = topLevelImages(e.message.content)
+      if (pictures.length > 0) {
+        heldPrompts.set(rowKey(e.uuid), pictures)
+        trace($, `append ${e.door} ${e.uuid}: ${pictures.length} image(s)`)
+        await $.state
+          .set({ ...promptPictures, id: rowKey(e.uuid) }, pictures)
+          .catch((error: unknown) => trace($, `state.set ${e.uuid}: ${String(error)}`))
+      }
+    }
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    if (e.surface !== 'terminal') {
+      return next(e)
+    }
+    const mode = await modeFor($)
+    if (mode === 'off') {
+      return next(e)
+    }
+    const pictures = await promptImages($, e.requestId, e.props.text)
+    if (/\[Image/.test(e.props.text)) {
+      traceOnce($, `UserMessage ${e.requestId}: ${pictures.length} image(s)`)
+    }
+    if (pictures.length === 0) {
+      return next(e)
+    }
+    const found = pictures.map((picture, i) => ({ id: `${e.requestId}#${i}`, picture }))
+
+    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+  })
+
+  on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.isErrored) {
+      return next(e)
+    }
+    const found = imagesIn(e.props.output, e.props.tool_use_id)
+    if (found.length === 0) {
+      return next(e)
+    }
+    const mode = await modeFor($)
+    traceOnce($, `ToolResult ${e.props.tool} ${e.props.tool_use_id}: ${found.length} image(s), ${mode}`)
+    if (mode === 'off') {
+      return next(e)
+    }
+
+    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+  })
+
+  // Reads fold into one count line (`Read 2 files`); the pictures go under it.
+  on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.isExpanded) {
+      return next(e)
+    }
+    const found = e.props.calls.flatMap((call, c) =>
+      call.isErrored ? [] : imagesIn(call.output, call.tool_use_id ?? `${e.requestId}:${c}`),
+    )
+    if (found.length === 0) {
+      return next(e)
+    }
+    const mode = await modeFor($)
+    traceOnce($, `ToolGroup ${e.requestId}: ${found.length} image(s), ${mode}`)
+    if (mode === 'off') {
+      return next(e)
+    }
+
+    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+  })
+}
+
+async function withPictures(
+  $: EngineInterface,
+  ui: Elements['terminal'],
+  engine: RenderElement,
+  site: string,
+  found: readonly Found[],
+  mode: 'image' | 'blocks',
+  viewport: RenderViewport | undefined,
+): Promise<RenderElement> {
+  const { Box } = ui
+  const maxColumns = Math.max(8, Math.min(config.maxColumns, (viewport?.columns ?? 80) - 6))
+  const drawn = await Promise.all(
+    found.map(({ id, picture }) =>
+      drawPicture($, ui, site, id, picture, mode, maxColumns, config.maxRows, viewport, found.length),
+    ),
+  )
+
+  return (
+    <Box flexDirection="column">
+      {engine}
+      <Box flexDirection="column" marginLeft={2}>
+        {drawn}
+      </Box>
+    </Box>
+  )
+}
+
+async function drawPicture(
+  $: EngineInterface,
+  ui: Elements['terminal'],
+  site: string,
+  id: string,
+  picture: TermImagesPicture,
+  mode: 'image' | 'blocks',
+  maxColumns: number,
+  maxRows: number,
+  viewport: RenderViewport | undefined,
+  share: number,
+): Promise<RenderElement> {
+  const { Image, Raster, Text } = ui
+  const png = await normalized($, id, picture)
+  if (png === null) {
+    return <Text dimColor>[{picture.mediaType}: could not be drawn]</Text>
+  }
+  const box = fit(png, maxColumns, maxRows)
+  const alt = `[image ${png.width}×${png.height}]`
+  if (mode === 'image') {
+    // `share` pictures split the drawing's Image budget.
+    const budget = Math.floor((TREE_IMAGE_BYTES * 0.9) / Math.max(1, share))
+    const shown = await scaled($, id, png, box, budget)
+    if (shown === null) {
+      return <Text dimColor>{alt}</Text>
+    }
+    probe($, site, id, { png: shown.data }, box, viewport)
+    return <Image key={id} source={{ png: shown.data }} columns={box.columns} rows={box.rows} alt={alt} />
+  }
+  const cells = await rasterCells($, id, png, box)
+
+  return cells === null ? (
+    <Text dimColor>{alt}</Text>
+  ) : (
+    <Raster key={id} columns={box.columns} rows={box.rows} cells={cells} />
+  )
+}
+
+// Keeps `drafts` in step with the `[Image #N]` tags in the prompt box.
+async function checkDraft($: EngineInterface): Promise<void> {
+  if (isCheckingDraft) {
+    return
+  }
+  isCheckingDraft = true
+  try {
+    const numbers = imageNumbers((await $.prompt.read()).text)
+    const key = numbers.join(',')
+    if (key === shownDraft) {
+      return
+    }
+    if (key !== lookingFor) {
+      lookingFor = key
+      draftLooks = 0
+    }
+    const dir = numbers.length === 0 ? undefined : await imagesDir($)
+    const list = await Promise.all(numbers.map(n => describeDraft($, dir, n)))
+    // A tag's file lands a moment after it: look again, a while, for one missing.
+    draftLooks += 1
+    const isWhole = list.every(one => one.path !== null)
+    shownDraft = isWhole || draftLooks >= DRAFT_LOOKS ? key : undefined
+    if (JSON.stringify(list) !== JSON.stringify(await read($, drafts))) {
+      if (list.length > 0) {
+        trace($, `draft: ${list.map(one => `#${one.n} ${one.format ?? 'not found'}`).join(', ')}`)
+      }
+      await update($, drafts, () => list)
+    }
+  } catch (error) {
+    trace($, `draft: ${String(error)}`)
+  } finally {
+    isCheckingDraft = false
+  }
+}
+
+// Claude Code keeps each pasted image as <temp root>/<project>/<session>/images/
+// <n>.<ext>, the temp root <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid> (claude-0
+// where there is no uid). The project folder is named after a directory that
+// may since have moved, so the session's folder is found by its id.
+async function imagesDir($: EngineInterface): Promise<string | undefined> {
+  const session = await $.session.id()
+  if (imagesAt?.session === session) {
+    return imagesAt.dir
+  }
+  const base = ((await $.env.get('CLAUDE_CODE_TMPDIR')) ?? '/tmp').replace(/[\\/]+$/, '')
+  for (const root of await dirsIn($, base)) {
+    if (!root.startsWith('claude-')) {
+      continue
+    }
+    for (const project of await dirsIn($, `${base}/${root}`)) {
+      const dir = `${base}/${root}/${project}/${session}/images`
+      if (await $.fs.exists(dir)) {
+        imagesAt = { session, dir }
+        trace($, `pasted images: ${dir}`)
+        return dir
+      }
+    }
+  }
+
+  return undefined
+}
+
+async function dirsIn($: EngineInterface, path: string): Promise<string[]> {
+  const entries = await $.fs.list(path).catch(() => [])
+
+  return entries.filter(entry => entry.kind === 'dir').map(entry => entry.name)
+}
+
+async function describeDraft($: EngineInterface, dir: string | undefined, n: number): Promise<TermImagesDraft> {
+  if (dir !== undefined) {
+    for (const format of FORMATS) {
+      const path = `${dir}/${n}.${format}`
+      if (await $.fs.exists(path)) {
+        const size = await sizeOf($, path)
+        // Unreadable yet: the file is still being written.
+        return size === undefined ? { n, path: null, format: null, size: null } : { n, path, format, size }
+      }
+    }
+  }
+
+  return { n, path: null, format: null, size: null }
+}
+
+/** The file's pixel size; null past what `$.fs.read` takes, undefined while it does not parse. */
+async function sizeOf($: EngineInterface, path: string): Promise<TermImagesDraft['size'] | undefined> {
+  if (draftSizes.has(path)) {
+    return draftSizes.get(path)
+  }
+  const size = await $.fs.read(path, { as: 'bytes' }).then(
+    ({ base64 }) => imageSize(fromBase64(base64)) ?? undefined,
+    () => null,
+  )
+  if (size !== undefined) {
+    draftSizes.set(path, size)
+  }
+
+  return size
+}
+
+/** Whether a tile is drawn from its file, which the terminal reads itself: a PNG, as a picture. */
+function isFileDrawn(one: TermImagesDraft, mode: Mode, isFileless: boolean): boolean {
+  return mode === 'image' && one.format === 'png' && !isFileless
+}
+
+async function draftPicture(
+  $: EngineInterface,
+  ui: Elements['terminal'],
+  site: string,
+  one: TermImagesDraft,
+  box: Box,
+  mode: 'image' | 'blocks',
+  isFileless: boolean,
+  share: number,
+  viewport: RenderViewport | undefined,
+): Promise<RenderElement> {
+  const { Box: Frame, Image, Text } = ui
+  const blank = (
+    <Frame width={box.columns} height={box.rows} alignItems="center" justifyContent="center">
+      <Text dimColor wrap="truncate">
+        no preview
+      </Text>
+    </Frame>
+  )
+  if (one.path === null || one.format === null) {
+    return blank
+  }
+  if (isFileDrawn(one, mode, isFileless)) {
+    const key = `draft-${one.n}`
+    const source: ImageSource = { file: one.path, format: 'png' }
+    probe($, site, key, source, box, viewport)
+    return <Image key={key} source={source} columns={box.columns} rows={box.rows} alt={`[Image #${one.n}]`} />
+  }
+  // Another format, half blocks, or a terminal that cannot read the file: its bytes, converted.
+  const { path, format } = one
+  const picture = await cached(draftBytes, path, () =>
+    $.fs.read(path, { as: 'bytes' }).then(
+      ({ base64 }) => ({ mediaType: MEDIA_TYPES[format], data: base64 }),
+      () => null,
+    ),
+  )
+  if (picture === null) {
+    return blank
+  }
+
+  return drawPicture($, ui, site, `draft:${path}`, picture, mode, box.columns, box.rows, viewport, share)
+}
+
+async function modeFor($: EngineInterface): Promise<Mode> {
+  const chosen = (await read($, modeOverride)) ?? config.mode
+  if (chosen !== 'auto') {
+    return chosen
+  }
+  if ((await read($, imageless)) !== null) {
+    return 'blocks'
+  }
+  detected ??= detect($)
+
+  return detected
+}
+
+// A first guess: Image draws through kitty's Unicode placeholders, which kitty
+// and Ghostty have; tmux passes no graphics through. The engine's own verdict,
+// read by the probe, replaces it.
+async function detect($: EngineInterface): Promise<'image' | 'blocks'> {
+  const [program, kitty, term, tmux] = await Promise.all([
+    $.env.get('TERM_PROGRAM'),
+    $.env.get('KITTY_WINDOW_ID'),
+    $.env.get('TERM'),
+    $.env.get('TMUX'),
+  ])
+  if (tmux) {
+    return 'blocks'
+  }
+  const isKittyGraphics =
+    program === 'ghostty' ||
+    kitty !== undefined ||
+    term === 'xterm-kitty' ||
+    term === 'xterm-ghostty'
+
+  return isKittyGraphics ? 'image' : 'blocks'
+}
+
+async function promptImages(
+  $: EngineInterface,
+  id: string,
+  text: string,
+): Promise<TermImagesPicture[]> {
+  const { value } = await $.state.get({ ...promptPictures, id: rowKey(id) })
+  if (value !== undefined && value.length > 0) {
+    return value
+  }
+  const held = heldPrompts.get(rowKey(id))
+  if (held !== undefined) {
+    return held
+  }
+  if (!/\[Image/.test(text)) {
+    return []
+  }
+  let looked = transcriptPrompts.get(id)
+  if (looked === undefined) {
+    looked = fromTranscript($, id).catch((error: unknown) => {
+      trace($, `transcript ${id}: ${String(error)}`)
+      return []
+    })
+    transcriptPrompts.set(id, looked)
+  }
+
+  return looked
+}
+
+async function fromTranscript($: EngineInterface, id: string): Promise<TermImagesPicture[]> {
+  return topLevelImages((await findRow($, id))?.message?.content)
+}
+
+/** The transcript's prompt row with images under `id` (or the id it is drawn under). */
+async function findRow($: EngineInterface, id: string): Promise<TranscriptRow | undefined> {
+  const session = await $.session.id()
+  const { exitCode, stdout } = await $.process.run(['/bin/sh', '-c', FIND_ROW, 'term-images', rowKey(id), session])
+  if (exitCode !== 0) {
+    return undefined
+  }
+
+  return stdout
+    .split('\n')
+    .map(parseRow)
+    .find(row =>
+      typeof row?.uuid === 'string' &&
+      rowKey(row.uuid) === rowKey(id) &&
+      topLevelImages(row.message?.content).length > 0,
+    )
+}
+
+// The transcript draws a user row under an id derived from the stored row's:
+// the same uuid with its last group zeroed. Rows are matched on the rest.
+function rowKey(id: string): string {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id.slice(0, 23) : id
+}
+
+type TranscriptRow = { uuid?: unknown; message?: { content?: unknown } }
+
+function parseRow(line: string): TranscriptRow | undefined {
+  try {
+    return JSON.parse(line) as TranscriptRow
+  } catch {
+    return undefined
+  }
+}
+
+/** The image blocks directly in a row's content (not inside a tool result). */
+function topLevelImages(content: unknown): TermImagesPicture[] {
+  if (!Array.isArray(content)) {
+    return []
+  }
+
+  return content.flatMap(block => {
+    const picture = asPicture(block)
+    return picture === undefined ? [] : [picture]
+  })
+}
+
+/** Every image in a tool's result, however that tool spells one. */
+function imagesIn(output: unknown, id: string): Found[] {
+  const pictures: TermImagesPicture[] = []
+  collect(output, pictures, 0)
+
+  return pictures.map((picture, i) => ({ id: `${id}#${i}`, picture }))
+}
+
+function collect(value: unknown, into: TermImagesPicture[], depth: number): void {
+  if (depth > 6 || value === null || typeof value !== 'object') {
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collect(item, into, depth + 1)
+    }
+    return
+  }
+  const picture = asPicture(value)
+  if (picture !== undefined) {
+    into.push(picture)
+    return
+  }
+  for (const item of Object.values(value)) {
+    collect(item, into, depth + 1)
+  }
+}
+
+// The Messages API's `{ source: { data, media_type } }`, MCP's `{ data,
+// mimeType }`, and the Read tool's `{ file: { base64, type } }`.
+function asPicture(block: unknown): TermImagesPicture | undefined {
+  if (block === null || typeof block !== 'object') {
+    return undefined
+  }
+  const one = block as Record<string, unknown>
+  if (one.type !== 'image') {
+    return undefined
+  }
+  const source = one.source as Record<string, unknown> | undefined
+  if (typeof source?.data === 'string') {
+    return { mediaType: String(source.media_type ?? 'image/png'), data: source.data }
+  }
+  if (typeof one.data === 'string') {
+    return { mediaType: String(one.mimeType ?? one.media_type ?? 'image/png'), data: one.data }
+  }
+  const file = one.file as Record<string, unknown> | undefined
+  if (typeof file?.base64 === 'string') {
+    return { mediaType: String(file.type ?? 'image/png'), data: file.base64 }
+  }
+
+  return undefined
+}
+
+/** The picture as a PNG an `Image` takes: passed through, or converted and shrunk. */
+function normalized($: EngineInterface, id: string, picture: TermImagesPicture): Promise<Png | null> {
+  return cached(pngs, id, () =>
+    toPng($, picture).catch((error: unknown) => {
+      trace($, `png ${id}: ${String(error)}`)
+      return null
+    }),
+  )
+}
+
+async function toPng($: EngineInterface, picture: TermImagesPicture): Promise<Png> {
+  const size = pngSize(picture.data)
+  if (size !== null && decodedSize(picture.data) <= MAX_PNG_BYTES) {
+    return { data: picture.data, ...size }
+  }
+  const sides = size === null ? ['0', '1600', '1024', '640'] : ['1600', '1024', '640']
+  for (const side of sides) {
+    const data = await convert($, picture.data, ['png', side, '0'])
+    const converted = pngSize(data)
+    if (converted !== null && decodedSize(data) <= MAX_PNG_BYTES) {
+      return { data, ...converted }
+    }
+  }
+
+  throw new Error('still over 2 MiB at 640 pixels')
+}
+
+/**
+ * The PNG shrunk to what `box` shows, and to `budget` base64 characters: a
+ * drawing's Image sources together stay within what it may carry.
+ */
+function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: number): Promise<Png | null> {
+  const needed = Math.max(box.columns * CELL_PIXELS.width, box.rows * CELL_PIXELS.height)
+  const side = Math.ceil(needed / 64) * 64
+  const longest = Math.max(png.width, png.height)
+  if (longest <= side && png.data.length <= budget) {
+    return Promise.resolve(png)
+  }
+
+  return cached(scaledPngs, `${id}@${side}/${budget}`, async () => {
+    let target = Math.min(side, longest)
+    for (let tries = 0; tries < 5; tries += 1) {
+      try {
+        const data = await convert($, png.data, ['png', String(target), '0'])
+        const size = pngSize(data)
+        if (size !== null && data.length <= budget) {
+          return { data, ...size }
+        }
+      } catch (error) {
+        trace($, `scale ${id}: ${String(error)}`)
+        return null
+      }
+      target = Math.max(16, Math.floor(target * 0.7))
+    }
+    trace($, `scale ${id}: still over ${budget} characters`)
+
+    return null
+  })
+}
+
+function rasterCells($: EngineInterface, id: string, png: Png, box: Box): Promise<string | null> {
+  return cached(rasters, `${id}@${box.columns}x${box.rows}`, async () => {
+    try {
+      const bmp = await convert($, png.data, ['bmp', String(box.columns), String(box.rows * 2)])
+      return toCells(parseBmp(fromBase64(bmp)), box)
+    } catch (error) {
+      trace($, `raster ${id}: ${String(error)}`)
+      return null
+    }
+  })
+}
+
+async function convert($: EngineInterface, data: string, args: readonly string[]): Promise<string> {
+  const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process.run(
+    ['/bin/sh', '-c', CONVERT, 'term-images', ...args],
+    { stdin: data, timeoutMs: 20_000 },
+  )
+  if (exitCode !== 0 || isStdoutTruncated) {
+    throw new Error(stderr.trim().slice(0, 200) || `exit ${exitCode}`)
+  }
+
+  return stdout.trim()
+}
+
+function cached<T>(table: Map<string, Promise<T>>, key: string, make: () => Promise<T>): Promise<T> {
+  const held = table.get(key)
+  if (held !== undefined) {
+    return held
+  }
+  const made = make()
+  table.set(key, made)
+  for (const oldest of table.keys()) {
+    if (table.size <= CACHE_ENTRIES) {
+      break
+    }
+    table.delete(oldest)
+  }
+
+  return made
+}
+
+// Once the drawing has had time to mount, swaps the Image to the same source:
+// the answer says whether it is mounted and drawn as a picture, or why not.
+function probe(
+  $: EngineInterface,
+  site: string,
+  key: string,
+  source: ImageSource,
+  box: Box,
+  viewport: RenderViewport | undefined,
+): void {
+  const at = `${site} ${key}`
+  if (probed.has(at)) {
+    return
+  }
+  probed.add(at)
+  const where = `${box.columns}x${box.rows} cells, viewport ${viewport?.columns ?? '?'} cols, fullscreen ${String(viewport?.isFullscreen)}`
+  const attempt = (waits: readonly number[]): void => {
+    $.clock.after(waits[0] ?? 800, () => {
+      void $.ui
+        .blit({ requestId: site, key, source })
+        .then(
+          async result => {
+            // A drawing that awaits a conversion mounts late, and the terminal is
+            // asked whether it reads files on first use: ask again.
+            const isUnsettled =
+              result.deny?.startsWith('no Image of its own is mounted') === true ||
+              result.deny?.startsWith('the terminal has not yet said') === true
+            if (isUnsettled && waits.length > 1) {
+              attempt(waits.slice(1))
+              return
+            }
+            trace($, `probe ${at} (${where}): ${result.deny ?? 'drawn as a picture'}`)
+            const reason = result.deny
+            if (reason?.includes('cannot read files on this machine') === true) {
+              await update($, fileless, () => reason)
+            } else if (reason?.startsWith('the Image draws its alt here') === true) {
+              await update($, imageless, () => reason)
+            }
+          },
+          (error: unknown) => trace($, `probe ${at}: ${String(error)}`),
+        )
+    })
+  }
+  attempt([800, 2000, 4000])
+}
+
+/** A line for the debug log (`claude --debug`), once per load. */
+function traceOnce($: EngineInterface, line: string): void {
+  if (!traced.has(line)) {
+    trace($, line)
+  }
+}
+
+function trace($: EngineInterface, line: string): void {
+  traced.add(line)
+  $.ui.log(`term-images: ${line}`, { to: 'debug' })
+}
+
+function positive(value: unknown, fallback: number): number {
+  return typeof value === 'number' && value >= 1 ? Math.floor(value) : fallback
+}

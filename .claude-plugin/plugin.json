@@ -1,0 +1,46 @@
+{
+  "name": "term-images",
+  "version": "0.1.0",
+  "description": "Shows a session's images in the terminal: pasted images above the prompt before sending, and images in the transcript (sent pastes, Read and MCP results)",
+  "author": {
+    "name": "recih"
+  },
+  "homepage": "https://github.com/recih/claude-mod-term-images",
+  "repository": "https://github.com/recih/claude-mod-term-images",
+  "license": "MIT",
+  "keywords": [
+    "images",
+    "paste",
+    "preview",
+    "terminal",
+    "kitty",
+    "mod"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "mode": {
+      "type": "string",
+      "title": "Image mode",
+      "description": "auto: kitty graphics in Ghostty or kitty, half-block colour cells elsewhere; image: always kitty graphics; blocks: always half-block cells; off",
+      "default": "auto",
+      "options": [
+        "auto",
+        "image",
+        "blocks",
+        "off"
+      ]
+    },
+    "maxRows": {
+      "type": "number",
+      "title": "Max image height (rows)",
+      "description": "The tallest an inline image is drawn, in terminal rows",
+      "default": 16
+    },
+    "maxColumns": {
+      "type": "number",
+      "title": "Max image width (columns)",
+      "description": "The widest an inline image is drawn, in terminal columns",
+      "default": 64
+    }
+  }
+}
