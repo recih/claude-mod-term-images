@@ -7,9 +7,11 @@
 #   scripts/e2e.sh                       # images made by scripts/test-images.sh
 #   scripts/e2e.sh test-images/generated/jpeg.jpg  # these files instead
 #   MENTIONED=path/to/a.png scripts/e2e.sh         # this file named in the reply
+#   MODEL=sonnet scripts/e2e.sh                    # another model (default: haiku)
 #
 # Needs `hc` (on PATH, or set HC=...) and `claude`. It starts a real session,
-# which uses your account. hc's terminals draw no kitty graphics, so the mod
+# which uses your account; the model only Reads files and echoes a line, so
+# the cheapest one, haiku, is the default. hc's terminals draw no kitty graphics, so the mod
 # draws half-block cells there: this checks conversion, layout and errors, not
 # kitty pictures. Exit code 0 when every picture was drawn.
 set -euo pipefail
@@ -32,9 +34,10 @@ native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else pri
 cleanup() { "$hc" kill "$name" >/dev/null 2>&1 || true; "$hc" rm "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-echo "starting claude in hc terminal $name (log: $log)"
+model=${MODEL:-haiku}
+echo "starting claude ($model) in hc terminal $name (log: $log)"
 "$hc" run --bg --name "$name" --no-notify --cwd "$(native "$root")" \
-  claude --plugin-dir "$(native "$root")" --debug-file "$(native "$log")" >/dev/null
+  claude --model "$model" --plugin-dir "$(native "$root")" --debug-file "$(native "$log")" >/dev/null
 "$hc" wait "$name" --timeout 90 >/dev/null
 
 echo "reading: $files"

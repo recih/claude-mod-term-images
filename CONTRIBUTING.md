@@ -44,9 +44,10 @@ npx -p typescript tsc -p . # type-check
 ```sh
 scripts/e2e.sh                        # images made by scripts/test-images.sh
 scripts/e2e.sh test-images/generated/jpeg.jpg  # these files instead
+MODEL=sonnet scripts/e2e.sh           # another model (default: haiku)
 ```
 
-It needs herdr-core's `hc` (on `PATH`, or `HC=/path/to/hc`), `claude`, and ImageMagick for the images. `scripts/test-images.sh` makes one image for each case the mod draws differently (a PNG over 2 MiB, a small tall PNG, a tiny PNG, JPEG, WebP, GIF, transparent PNG, WebP and GIF, an animated GIF), each labelled with its format; `test-images/` is ignored by git. It starts `claude --plugin-dir .` in a background `hc` terminal with a debug log, has it `Read` the images and then name one in a reply, then fails if the reply's file was not found, the screen shows `could not be drawn` or a picture still converting, or the log has a conversion error. It starts a real session, which uses your account. `hc` terminals draw no kitty graphics, so this covers conversion, layout and errors in block mode; kitty pictures still need a look in a real terminal.
+It needs herdr-core's `hc` (on `PATH`, or `HC=/path/to/hc`), `claude`, and ImageMagick for the images. `scripts/test-images.sh` makes one image for each case the mod draws differently (a PNG over 2 MiB, a small tall PNG, a tiny PNG, JPEG, WebP, GIF, transparent PNG, WebP and GIF, an animated GIF), each labelled with its format; `test-images/` is ignored by git. It starts `claude --plugin-dir .` in a background `hc` terminal with a debug log, has it `Read` the images and then name one in a reply, then fails if the reply's file was not found, the screen shows `could not be drawn` or a picture still converting, or the log has a conversion error. It starts a real session, which uses your account, on haiku by default: the model only reads files and echoes a line. `hc` terminals draw no kitty graphics, so this covers conversion, layout and errors in block mode; kitty pictures still need a look in a real terminal.
 
 `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`. Claude Code writes that folder (the API types for your build) the first time it loads the mod, for example with `--plugin-dir` above. It is ignored by git, so type-checking works only after one load.
 
