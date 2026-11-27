@@ -35,9 +35,13 @@ cleanup() { "$hc" kill "$name" >/dev/null 2>&1 || true; "$hc" rm "$name" >/dev/n
 trap cleanup EXIT
 
 model=${MODEL:-haiku}
+# A status line that prints nothing: yours would land in the screen this reads
+# (and its files), with whatever it shows, such as your accounts.
+settings="$work/settings.json"
+printf '%s\n' '{"statusLine": {"type": "command", "command": "exit 0"}}' >"$settings"
 echo "starting claude ($model) in hc terminal $name (log: $log)"
 "$hc" run --bg --name "$name" --no-notify --cwd "$(native "$root")" \
-  claude --model "$model" --plugin-dir "$(native "$root")" --debug-file "$(native "$log")" >/dev/null
+  claude --model "$model" --settings "$(native "$settings")" --plugin-dir "$(native "$root")" --debug-file "$(native "$log")" >/dev/null
 "$hc" wait "$name" --timeout 90 >/dev/null
 
 echo "reading: $files"
