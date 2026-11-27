@@ -1,5 +1,6 @@
 import type { On, SessionInfo } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
+import type { FoundElement, MockClock } from 'claude-code/testing'
 
 import { fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, tileBox, toBase64, toCells } from '../hooks/pixels'
 
@@ -38,6 +39,13 @@ function jpegHead(width: number, height: number): Uint8Array {
   return Uint8Array.from([0xff, 0xd8, ...app0, ...sof0])
 }
 
+/** Lets background conversions run: each starts on a timer and draws the rows again when done. */
+async function settle(clock: MockClock): Promise<void> {
+  for (let step = 0; step < 3; step += 1) {
+    await clock.advance(0)
+  }
+}
+
 // What the engine draws beneath the plugin: its own row.
 function engine(on: On): void {
   on('ui.render', ($, e) => $.ui.resolve(e).Text({ children: 'the engine row' }))
@@ -58,6 +66,25 @@ describe('drawing', () => {
     expect(image).toBeDefined()
     expect(image?.props.columns).toBe(1)
     expect(image?.props.rows).toBe(1)
+    await ui.unmount()
+  })
+
+  test('several pictures sit side by side, wrapping, not one per line', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const call = { tool_use_id: 'toolu_7', tool: 'Read', input: {}, isRunning: false, isErrored: false, isInterrupted: false, output: READ_RESULT }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolGroup',
+      props: { calls: [call, { ...call, tool_use_id: 'toolu_8' }], isActive: false, isExpanded: false },
+      viewport: VIEWPORT,
+    })
+    const outer = await ui.find({ type: 'Box' })
+    const row = outer?.children.find(
+      (child): child is FoundElement =>
+        typeof child === 'object' && child !== null && (child as FoundElement).type === 'Box' && 'flexWrap' in (child as FoundElement).props,
+    )
+    expect(row?.props).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap' })
     await ui.unmount()
   })
 
@@ -109,6 +136,7 @@ describe('drawing', () => {
 
   test('pictures in one drawing are shrunk to share its Image budget', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
+    const clock = mock.clock(on)
     // Two pictures of 1.2M characters each: over 2 MiB together; sips shrinks them.
     const big = { type: 'image', file: { base64: PNG_1 + 'A'.repeat(1_200_000), type: 'image/png' } }
     on('process.run', () => ({ value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
@@ -120,6 +148,7 @@ describe('drawing', () => {
       props: { calls: [{ ...call, tool_use_id: 'a', output: big }, { ...call, tool_use_id: 'b', output: big }], isActive: false, isExpanded: false },
       viewport: VIEWPORT,
     })
+    await settle(clock)
     for (const key of ['a#0', 'b#0']) {
       const image = await ui.find({ type: 'Image', key })
       expect((image?.props.source as { png: string } | undefined)?.png).toBe(PNG_1)
@@ -129,6 +158,7 @@ describe('drawing', () => {
 
   test('on Windows a JPEG is converted in Git Bash, not /bin/sh', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
+    const clock = mock.clock(on)
     const bash = 'D:\\Git\\bin\\bash.exe'
     const shells: string[] = []
     on('session.info', () => ({ value: { platform: 'windows' } as SessionInfo }))
@@ -146,10 +176,43 @@ describe('drawing', () => {
       props: { tool_use_id: 'toolu_6', tool: 'Read', output: jpeg, isErrored: false },
       viewport: VIEWPORT,
     })
+    await settle(clock)
     const image = await ui.find({ type: 'Image', key: 'toolu_6#0' })
     expect((image?.props.source as { png?: string } | undefined)?.png).toBe(PNG_1)
     expect(shells).toEqual([bash])
     await ui.unmount()
+  })
+
+  test('a failed conversion says why, and is tried again a while later', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    let isBroken = true
+    on('process.run', () => ({
+      value: isBroken
+        ? { exitCode: 1, stdout: '', stderr: 'magick: no such delegate', isStdoutTruncated: false, isStderrTruncated: false }
+        : { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    }))
+    const jpeg = { type: 'image', file: { base64: toBase64(jpegHead(2, 2)), type: 'image/jpeg' } }
+    const draw = () =>
+      $.ui.mount({
+        plugin: 'term-images',
+        surface: 'terminal',
+        component: 'ToolResult',
+        props: { tool_use_id: 'toolu_9', tool: 'Read', output: jpeg, isErrored: false },
+        viewport: VIEWPORT,
+      })
+
+    const failed = await draw()
+    await settle(clock)
+    expect(await failed.find({ type: 'Text', text: /could not be drawn: .*magick: no such delegate/ })).toBeDefined()
+    await failed.unmount()
+
+    isBroken = false
+    await clock.advance(5_000)
+    const again = await draw()
+    await settle(clock)
+    expect((await again.find({ type: 'Image', key: 'toolu_9#0' }))?.props.source).toEqual({ png: PNG_1 })
+    await again.unmount()
   })
 
   test('off leaves the engine row alone', { options: { mode: 'off' } }, async ($, on) => {
@@ -292,6 +355,7 @@ describe('drafts', () => {
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
     await clock.advance(200)
     const band = await $.ui.mount({ plugin: 'term-images', surface: 'terminal', component: 'AbovePrompt', props: BAND, viewport: VIEWPORT })
+    await settle(clock)
     const image = await band.find({ type: 'Image' })
     expect((image?.props.source as { png?: string } | undefined)?.png).toBe(PNG_1)
     await band.unmount()

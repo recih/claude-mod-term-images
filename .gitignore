@@ -12,3 +12,6 @@
 # Logs and dependencies
 *.log
 node_modules/
+
+# Test images: made by scripts/test-images.sh, or kept locally
+test-images/

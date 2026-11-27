@@ -22,8 +22,14 @@ const MAX_PNG_BYTES = 2 * 1024 * 1024
 const TREE_IMAGE_BYTES = 2 * 1024 * 1024
 /** About what a terminal cell spans on a Retina screen: the pixels a box needs. */
 const CELL_PIXELS = { width: 20, height: 40 }
+/** How long a failed conversion is shown as failed before a drawing tries it again. */
+const RETRY_MS = 5_000
+/** How many times a failure is tried again. */
+const MAX_RETRIES = 3
 /** How many converted pictures stay in memory. */
 const CACHE_ENTRIES = 32
+/** How many results of background work stay in memory: a picture's PNG, its fitted copy, its cells. */
+const MADE_ENTRIES = CACHE_ENTRIES * 4
 const MODES: readonly TermImagesMode[] = ['auto', 'image', 'blocks', 'off']
 
 // base64 on stdin -> converted picture as base64 on stdout.
@@ -71,10 +77,14 @@ let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64 }
 let detected: Promise<'image' | 'blocks'> | undefined
 let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
-const transcriptPrompts = new Map<string, Promise<TermImagesPicture[]>>()
-const pngs = new Map<string, Promise<Png | null>>()
-const rasters = new Map<string, Promise<string | null>>()
-const scaledPngs = new Map<string, Promise<Png | null>>()
+/** What `made` made, by key (`png:`, `fit:`, `cells:`, `row:`), oldest first. */
+const madeValues = new Map<string, unknown>()
+/** The keys `made` is making now. */
+const making = new Set<string>()
+/** How often a key's failure has been tried again. */
+const retries = new Map<string, number>()
+/** Why a picture could not be converted, by its id. */
+const failures = new Map<string, string>()
 /** Lines already written to the debug log, so a redraw does not repeat them. */
 const traced = new Set<string>()
 const probed = new Set<string>()
@@ -283,7 +293,8 @@ async function withPictures(
   return (
     <Box flexDirection="column">
       {engine}
-      <Box flexDirection="column" marginLeft={2}>
+      {/* Side by side, wrapping onto the next row when the terminal runs out of width. */}
+      <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1} marginLeft={2}>
         {drawn}
       </Box>
     </Box>
@@ -302,24 +313,40 @@ async function drawPicture(
   viewport: RenderViewport | undefined,
   share: number,
 ): Promise<RenderElement> {
-  const { Image, Raster, Text } = ui
-  const png = await normalized($, id, picture)
+  const { Box: Frame, Image, Raster, Text } = ui
+  const png = normalized($, id, picture)
+  if (png === undefined) {
+    return <Text key={id} dimColor>[{picture.mediaType}: …]</Text>
+  }
   if (png === null) {
-    return <Text dimColor>[{picture.mediaType}: could not be drawn]</Text>
+    const why = failures.get(id)
+    return <Text key={id} dimColor>[{picture.mediaType}: could not be drawn{why === undefined ? '' : `: ${why}`}]</Text>
   }
   const box = fit(png, maxColumns, maxRows)
   const alt = `[image ${png.width}×${png.height}]`
+  // Its place kept while the last step is made, so the rows do not jump.
+  const waiting = (
+    <Frame key={id} width={box.columns} height={box.rows} alignItems="center" justifyContent="center">
+      <Text dimColor>…</Text>
+    </Frame>
+  )
   if (mode === 'image') {
     // `share` pictures split the drawing's Image budget.
     const budget = Math.floor((TREE_IMAGE_BYTES * 0.9) / Math.max(1, share))
-    const shown = await scaled($, id, png, box, budget)
+    const shown = scaled($, id, png, box, budget)
+    if (shown === undefined) {
+      return waiting
+    }
     if (shown === null) {
-      return <Text dimColor>{alt}</Text>
+      return <Text key={id} dimColor>{alt}</Text>
     }
     probe($, site, id, { png: shown.data }, box, viewport)
     return <Image key={id} source={{ png: shown.data }} columns={box.columns} rows={box.rows} alt={alt} />
   }
-  const cells = await rasterCells($, id, png, box)
+  const cells = rasterCells($, id, png, box)
+  if (cells === undefined) {
+    return waiting
+  }
 
   return cells === null ? (
     <Text dimColor>{alt}</Text>
@@ -539,21 +566,19 @@ async function promptImages(
   if (!/\[Image/.test(text)) {
     return []
   }
-  let looked = transcriptPrompts.get(id)
-  if (looked === undefined) {
-    looked = fromTranscript($, id).catch((error: unknown) => {
-      trace($, `transcript ${id}: ${String(error)}`)
-      return []
-    })
-    transcriptPrompts.set(id, looked)
-  }
-  const found = await looked
-  if (found.length > 0) {
+  // Not in the transcript (yet, or it cannot be read): looked for again a while later.
+  const found = made(
+    $,
+    `row:${id}`,
+    () =>
+      fromTranscript($, id).catch((error: unknown): TermImagesPicture[] => {
+        trace($, `transcript ${id}: ${String(error)}`)
+        return []
+      }),
+    value => value.length === 0,
+  )
+  if (found !== undefined && found.length > 0) {
     return found
-  }
-  // Not in the transcript (yet, or it cannot be read): look again next drawing.
-  if (transcriptPrompts.get(id) === looked) {
-    transcriptPrompts.delete(id)
   }
 
   return sentImages($, text)
@@ -681,12 +706,31 @@ function asPicture(block: unknown): TermImagesPicture | undefined {
 }
 
 /** The picture as a PNG an `Image` takes: passed through, or converted and shrunk. */
-function normalized($: EngineInterface, id: string, picture: TermImagesPicture): Promise<Png | null> {
-  return cached(pngs, id, () =>
-    toPng($, picture).catch((error: unknown) => {
-      trace($, `png ${id}: ${String(error)}`)
-      return null
-    }),
+/** An error's first line, short enough to sit beside the picture it stopped. */
+function briefly(error: unknown): string {
+  const text = (error instanceof Error ? error.message : String(error)).split('\n')[0]?.trim() ?? ''
+
+  return text.length > 120 ? `${text.slice(0, 117)}...` : text
+}
+
+/** The picture as a PNG an `Image` takes; null when it cannot be; undefined while it is made. */
+function normalized($: EngineInterface, id: string, picture: TermImagesPicture): Png | null | undefined {
+  // A PNG small enough passes through as it is: nothing to wait for.
+  const size = pngSize(picture.data)
+  if (size !== null && decodedSize(picture.data) <= MAX_PNG_BYTES) {
+    return { data: picture.data, ...size }
+  }
+
+  return made(
+    $,
+    `png:${id}`,
+    () =>
+      toPng($, picture).catch((error: unknown) => {
+        trace($, `png ${id}: ${String(error)}`)
+        failures.set(id, briefly(error))
+        return null
+      }),
+    value => value === null,
   )
 }
 
@@ -711,83 +755,160 @@ async function toPng($: EngineInterface, picture: TermImagesPicture): Promise<Pn
  * The PNG shrunk to what `box` shows, and to `budget` base64 characters: a
  * drawing's Image sources together stay within what it may carry.
  */
-function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: number): Promise<Png | null> {
+function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: number): Png | null | undefined {
   const needed = Math.max(box.columns * CELL_PIXELS.width, box.rows * CELL_PIXELS.height)
   const side = Math.ceil(needed / 64) * 64
   const longest = Math.max(png.width, png.height)
   if (longest <= side && png.data.length <= budget) {
-    return Promise.resolve(png)
+    return png
   }
 
-  return cached(scaledPngs, `${id}@${side}/${budget}`, async () => {
-    let target = Math.min(side, longest)
-    for (let tries = 0; tries < 5; tries += 1) {
-      try {
-        const data = await convert($, png.data, ['png', String(target), '0'])
-        const size = pngSize(data)
-        if (size !== null && data.length <= budget) {
-          return { data, ...size }
+  return made(
+    $,
+    `fit:${id}@${side}/${budget}`,
+    async (): Promise<Png | null> => {
+      let target = Math.min(side, longest)
+      for (let tries = 0; tries < 5; tries += 1) {
+        try {
+          const data = await convert($, png.data, ['png', String(target), '0'])
+          const size = pngSize(data)
+          if (size !== null && data.length <= budget) {
+            return { data, ...size }
+          }
+        } catch (error) {
+          trace($, `scale ${id}: ${String(error)}`)
+          return null
         }
-      } catch (error) {
-        trace($, `scale ${id}: ${String(error)}`)
-        return null
+        target = Math.max(16, Math.floor(target * 0.7))
       }
-      target = Math.max(16, Math.floor(target * 0.7))
-    }
-    trace($, `scale ${id}: still over ${budget} characters`)
+      trace($, `scale ${id}: still over ${budget} characters`)
 
-    return null
-  })
+      return null
+    },
+    value => value === null,
+  )
 }
 
-function rasterCells($: EngineInterface, id: string, png: Png, box: Box): Promise<string | null> {
-  return cached(rasters, `${id}@${box.columns}x${box.rows}`, async () => {
-    try {
-      const bmp = await convert($, png.data, ['bmp', String(box.columns), String(box.rows * 2)])
-      return toCells(parseBmp(fromBase64(bmp)), box)
-    } catch (error) {
-      trace($, `raster ${id}: ${String(error)}`)
-      return null
-    }
+function rasterCells($: EngineInterface, id: string, png: Png, box: Box): string | null | undefined {
+  return made(
+    $,
+    `cells:${id}@${box.columns}x${box.rows}`,
+    async (): Promise<string | null> => {
+      try {
+        const bmp = await convert($, png.data, ['bmp', String(box.columns), String(box.rows * 2)])
+        return toCells(parseBmp(fromBase64(bmp)), box)
+      } catch (error) {
+        trace($, `raster ${id}: ${String(error)}`)
+        return null
+      }
+    },
+    value => value === null,
+  )
+}
+
+/**
+ * The value under `key` once made; undefined while it is being made.
+ *
+ * The work starts from a timer, outside the drawing that asks: the engine drops
+ * a drawing when its input changes (a tool group finishing, a resize), and that
+ * aborts any process the drawing started. Once made, the rows are drawn again.
+ * A result `isFailed` calls a failure is tried again RETRY_MS later, up to
+ * MAX_RETRIES times.
+ */
+function made<T>($: EngineInterface, key: string, make: () => Promise<T>, isFailed: (value: T) => boolean): T | undefined {
+  if (madeValues.has(key)) {
+    return madeValues.get(key) as T
+  }
+  if (!making.has(key)) {
+    making.add(key)
+    $.clock.after(0, () => {
+      void make()
+        .then(value => {
+          madeValues.set(key, value)
+          for (const oldest of madeValues.keys()) {
+            if (madeValues.size <= MADE_ENTRIES) {
+              break
+            }
+            madeValues.delete(oldest)
+          }
+          if (isFailed(value)) {
+            retryLater($, key)
+          } else {
+            retries.delete(key)
+          }
+        })
+        .catch((error: unknown) => trace($, `${key}: ${String(error)}`))
+        .finally(() => {
+          making.delete(key)
+          $.ui.invalidate('ui.render')
+        })
+    })
+  }
+
+  return undefined
+}
+
+/** Forgets a failed result a while later, so a drawing after that makes it again. */
+function retryLater($: EngineInterface, key: string): void {
+  const tried = retries.get(key) ?? 0
+  if (tried >= MAX_RETRIES) {
+    return
+  }
+  retries.set(key, tried + 1)
+  $.clock.after(RETRY_MS, () => {
+    madeValues.delete(key)
+    $.ui.invalidate('ui.render')
   })
 }
 
 async function convert($: EngineInterface, data: string, args: readonly string[]): Promise<string> {
-  const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process.run(
-    [await shellFor($), '-c', CONVERT, 'term-images', ...args],
-    { stdin: data, timeoutMs: 20_000 },
-  )
+  const sh = await shellFor($)
+  const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process
+    .run([sh, '-c', CONVERT, 'term-images', ...args], { stdin: data, timeoutMs: 20_000 })
+    .catch((error: unknown) => {
+      throw new Error(`${sh}: ${briefly(error)}`)
+    })
   if (exitCode !== 0 || isStdoutTruncated) {
-    throw new Error(stderr.trim().slice(0, 200) || `exit ${exitCode}`)
+    throw new Error(`${sh}: ${stderr.trim().slice(0, 200) || `exit ${exitCode}`}`)
   }
 
   return stdout.trim()
 }
 
-/** The POSIX shell the scripts run in: /bin/sh, and on Windows Git for Windows' bash, which Claude Code needs there. */
+/**
+ * The POSIX shell the scripts run in: /bin/sh, and on Windows Git for Windows'
+ * bash, which Claude Code needs there. Only a sure answer is kept; a guess is
+ * made again next time.
+ */
 function shellFor($: EngineInterface): Promise<string> {
-  shell ??= findShell($)
+  shell ??= findShell($).then(found => {
+    if (!found.isSure) {
+      shell = undefined
+    }
+    return found.path
+  })
 
   return shell
 }
 
-async function findShell($: EngineInterface): Promise<string> {
+async function findShell($: EngineInterface): Promise<{ path: string; isSure: boolean }> {
   const info = await $.session.info().catch(() => undefined)
   if (info?.platform !== 'windows') {
-    return '/bin/sh'
+    return { path: '/bin/sh', isSure: info !== undefined }
   }
   const programFiles = (await $.env.get('ProgramFiles')) ?? 'C:\\Program Files'
   const candidates = [await $.env.get('CLAUDE_CODE_GIT_BASH_PATH'), `${programFiles}\\Git\\bin\\bash.exe`]
   for (const one of candidates) {
     if (one !== undefined && one !== '' && (await $.fs.exists(one).catch(() => false))) {
       trace($, `shell: ${one}`)
-      return one
+      return { path: one, isSure: true }
     }
   }
   trace($, 'shell: no Git Bash found, trying bash on PATH')
 
-  return 'bash'
+  return { path: 'bash', isSure: false }
 }
+
 
 function cached<T>(table: Map<string, Promise<T>>, key: string, make: () => Promise<T>): Promise<T> {
   const held = table.get(key)
