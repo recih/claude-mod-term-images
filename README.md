@@ -52,6 +52,17 @@ The `/term-images` command switches the mode for the current session:
 /term-images blocks
 ```
 
+### Expand and open
+
+Under each picture in the transcript are two links:
+
+- **expand** draws it at the terminal's width, in place; **collapse** takes it back. A picture already drawn at its own size has no expand link, and in the ctrl+o transcript pictures are drawn large anyway.
+- **open** opens it in your system's image viewer: the file a `Read` read, or else a copy of the picture saved to the temp folder.
+
+A plain click works in Claude Code's fullscreen mode, which reports clicks. Outside it only a `Read`'s **open** link is shown, which a ctrl+click (cmd+click on macOS) lets the terminal open itself; use ctrl+o to see pictures large.
+
+The `icons` setting picks the links' icons: `unicode` (`expand ↕ · open ↗`, in most fonts), `nerd-font` (Material Design icons from a [Nerd Font](https://www.nerdfonts.com/)) or `none`.
+
 ### Settings
 
 Set these in the plugin's options (`/plugin` → term-images):
@@ -61,6 +72,7 @@ Set these in the plugin's options (`/plugin` → term-images):
 | `mode`       | `auto`  | `auto`, `image`, `blocks` or `off`         |
 | `maxRows`    | `16`    | The tallest an inline image is drawn, in terminal rows |
 | `maxColumns` | `64`    | The widest an inline image is drawn, in terminal columns |
+| `icons`      | `unicode` | Link icons: `unicode`, `nerd-font` or `none` |
 
 ## Development
 

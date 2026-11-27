@@ -20,7 +20,7 @@ log="$work/debug.log"
 if [ $# -gt 0 ]; then files="$*"; else
   "$root/scripts/test-images.sh" >/dev/null
   files=""
-  for one in png-large.png png-tall.png jpeg.jpg webp.webp gif.gif alpha.png alpha.webp alpha.gif animated.gif; do
+  for one in png-large.png png-tall.png png-small.png jpeg.jpg webp.webp gif.gif alpha.png alpha.webp alpha.gif animated.gif; do
     files="$files test-images/generated/$one"
   done
 fi

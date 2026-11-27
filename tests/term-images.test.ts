@@ -242,6 +242,161 @@ describe('drawing', () => {
   })
 })
 
+describe('expand and open', () => {
+  // An 800 x 400 PNG, as far as its header says: drawn as it is, no conversion.
+  const WIDE = { type: 'image', file: { base64: toBase64(pngHead(800, 400)), type: 'image/png' } }
+  const OK = { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+
+  function readResult(id: string, isExpanded = false) {
+    return {
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: { tool_use_id: id, tool: 'Read', output: WIDE, isErrored: false, isExpanded },
+      viewport: VIEWPORT,
+    } as const
+  }
+
+  function toolUse(id: string) {
+    return {
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolUse',
+      props: { tool_use_id: id, tool: 'Read', input: { file_path: 'C:\\pics\\wide.png' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true, output: WIDE },
+      viewport: VIEWPORT,
+    } as const
+  }
+
+  test('a group unfolded in place draws its rows\' pictures: their results are inline, with no ToolResult', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount(toolUse('toolu_u1'))
+    expect(await ui.find({ type: 'Image', key: 'toolu_u1#0' })).toBeDefined()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain('[open ↗](file:///C:/pics/wide.png)')
+    await ui.unmount()
+  })
+
+  test('a standalone row leaves its pictures to its ToolResult, not drawing them twice', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const result = await $.ui.mount(readResult('toolu_u2', true))
+    expect(await result.find({ type: 'Image' })).toBeDefined()
+    await result.unmount()
+
+    const row = await $.ui.mount(toolUse('toolu_u2'))
+    expect(await row.find({ type: 'Image' })).toBeUndefined()
+    await row.unmount()
+  })
+
+  test('the expand link draws a picture at the terminal\'s width, and collapse takes it back', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount(readResult('toolu_e1'))
+    const columns = async () => (await ui.find({ type: 'Image', key: 'toolu_e1#0' }))?.props.columns as number
+    const small = await columns()
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/^\[expand ↕\]/)
+
+    await ui.press({ key: 'caption:toolu_e1#0', link: { href: '#term-images-expand-toolu_e1%230' } })
+    const large = await columns()
+    expect(large).toBeGreaterThan(small)
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/^\[collapse ↕\]/)
+
+    await ui.press({ key: 'caption:toolu_e1#0', link: { href: '#term-images-expand-toolu_e1%230' } })
+    expect(await columns()).toBe(small)
+    await ui.unmount()
+  })
+
+  test('icons nerd-font draws Material Design icons from a Nerd Font', { options: { mode: 'image', icons: 'nerd-font' } }, async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount(readResult('toolu_i1'))
+    const glyph = (code: number) => String.fromCodePoint(code)
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe(
+      `[expand ${glyph(0xf0616)}](#term-images-expand-toolu_i1%230) · [open ${glyph(0xf03cc)}](#term-images-open-toolu_i1%230)`,
+    )
+    await ui.unmount()
+  })
+
+  test('icons none leaves the words alone', { options: { mode: 'image', icons: 'none' } }, async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount(readResult('toolu_i2'))
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[expand](#term-images-expand-toolu_i2%230) · [open](#term-images-open-toolu_i2%230)')
+    await ui.unmount()
+  })
+
+  test('a picture already at its own size offers only open: expand would draw it no larger', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const small = { type: 'image', file: { base64: toBase64(pngHead(60, 40)), type: 'image/png' } }
+    const ui = await $.ui.mount({ ...readResult('toolu_s1'), props: { ...readResult('toolu_s1').props, output: small } })
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_s1#0' }))?.props.text).toBe('[open ↗](#term-images-open-toolu_s1%230)')
+    await ui.unmount()
+  })
+
+  test('in the ctrl+o transcript a picture is drawn large, with no expand link', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const folded = await $.ui.mount(readResult('toolu_e2'))
+    const small = (await folded.find({ type: 'Image' }))?.props.columns as number
+    await folded.unmount()
+
+    const full = await $.ui.mount(readResult('toolu_e3', true))
+    expect((await full.find({ type: 'Image' }))?.props.columns as number).toBeGreaterThan(small)
+    expect((await full.find({ type: 'Markdown' }))?.props.text).toBe('[open ↗](#term-images-open-toolu_e3%230)')
+    await full.unmount()
+  })
+
+  test('open opens a Read\'s own file in the default viewer', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const runs: string[][] = []
+    on('session.info', () => ({ value: { platform: 'windows' } as SessionInfo }))
+    on('process.run', ($, e) => {
+      runs.push([...e.argv])
+      return { value: { ...OK, exitCode: 1 } } // explorer.exe's answer when it opened the file
+    })
+    const call = { tool_use_id: 'toolu_e4', tool: 'Read', input: { file_path: 'C:\\pics\\a cat.png' }, isRunning: false, isErrored: false, isInterrupted: false, output: WIDE }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolGroup',
+      props: { calls: [call], isActive: false, isExpanded: false },
+      viewport: VIEWPORT,
+    })
+    const href = 'file:///C:/pics/a%20cat.png'
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain(`[open ↗](${href})`)
+
+    await ui.press({ key: 'caption:toolu_e4#0', link: { href } })
+    expect(runs).toEqual([['explorer.exe', 'C:\\pics\\a cat.png']])
+    await ui.unmount()
+  })
+
+  test('outside fullscreen, which reports no clicks, a caption keeps only a file\'s open link', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const mainScreen = { columns: 100, rows: 40, isFullscreen: false }
+    const bytesOnly = await $.ui.mount({ ...readResult('toolu_m1'), viewport: mainScreen })
+    expect(await bytesOnly.find({ type: 'Image' })).toBeDefined()
+    expect(await bytesOnly.find({ type: 'Markdown' })).toBeUndefined()
+    await bytesOnly.unmount()
+
+    const fromFile = await $.ui.mount({ ...toolUse('toolu_m2'), viewport: mainScreen })
+    expect((await fromFile.find({ type: 'Markdown' }))?.props.text).toBe('[open ↗](file:///C:/pics/wide.png)')
+    await fromFile.unmount()
+  })
+
+  test('open saves a picture with no file of its own, then opens the copy', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const runs: { argv: string[]; stdin?: string }[] = []
+    on('session.info', () => ({ value: { platform: 'macos' } as SessionInfo }))
+    on('env.get', ($, e) => ({ value: e.name === 'TMPDIR' ? '/var/tmp/' : undefined }))
+    on('process.run', ($, e) => {
+      runs.push({ argv: [...e.argv], stdin: e.init?.stdin })
+      return { value: OK }
+    })
+    const ui = await $.ui.mount(readResult('toolu_e5'))
+    await ui.press({ key: 'caption:toolu_e5#0', link: { href: '#term-images-open-toolu_e5%230' } })
+
+    const copy = '/var/tmp/term-images/toolu_e5_0.png'
+    expect(runs[0]?.argv.slice(-2)).toEqual(['term-images', copy])
+    expect(runs[0]?.stdin).toBe(WIDE.file.base64)
+    expect(runs[1]?.argv).toEqual(['open', copy])
+    await ui.unmount()
+  })
+})
+
 describe('drafts', () => {
   const DIR = '/tmp/t/claude-501/-work/sess-1/images'
 

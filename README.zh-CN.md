@@ -52,6 +52,17 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 /term-images blocks
 ```
 
+### 展开和打开
+
+对话记录里每张图下面有两个链接：
+
+- **expand**：在原地按终端宽度画大图；**collapse** 恢复原大小。已经按原始大小显示的小图没有 expand 链接；在 ctrl+o 打开的完整对话记录里，图片本来就画成大图。
+- **open**：用系统默认的图片浏览器打开：`Read` 读的原文件；没有原文件时，先把图片另存到临时目录再打开。
+
+在 Claude Code 的全屏模式下（能接收鼠标点击）直接单击即可。非全屏模式下只显示 `Read` 图片的 **open** 链接，按 Ctrl+单击（macOS 上是 Cmd+单击）由终端自己打开原文件；要看大图可以用 ctrl+o。
+
+`icons` 设置决定链接旁的图标：`unicode`（`expand ↕ · open ↗`，大多数字体都能显示）、`nerd-font`（[Nerd Font](https://www.nerdfonts.com/) 里的 Material Design 图标）或 `none`（只显示文字）。
+
 ### 设置
 
 在插件选项中设置（`/plugin` → term-images）：
@@ -61,6 +72,7 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 | `mode`       | `auto` | `auto`、`image`、`blocks` 或 `off` |
 | `maxRows`    | `16`   | 图片最大高度（终端行数）           |
 | `maxColumns` | `64`   | 图片最大宽度（终端列数）           |
+| `icons`      | `unicode` | 链接图标：`unicode`、`nerd-font` 或 `none` |
 
 ## 开发
 

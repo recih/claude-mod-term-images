@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - A plugin icon (`.claude-plugin/icon.png`).
+- `expand · open` under each picture in the transcript: **expand** draws it at the terminal's width in place (**collapse** takes it back), and the ctrl+o transcript draws pictures large anyway; **open** opens it in the system's image viewer (`explorer.exe`, `open` or `xdg-open`): a `Read`'s own file, or a copy saved to the temp folder. A picture already at its own size has no expand link; outside fullscreen, which reports no clicks, only a `Read`'s open link stays, for a ctrl+click.
+- `icons` option for those links: `unicode` (`↕`, `↗`; the default), `nerd-font` (Material Design icons from a Nerd Font) or `none`.
 - `scripts/e2e.sh`: an end-to-end check in a real Claude Code session through herdr-core's `hc`, over images `scripts/test-images.sh` makes with ImageMagick, one per case the mod draws differently.
 
 ### Changed
@@ -20,6 +22,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Sent pastes stayed blank when another mod ahead did not pass `session.append` on: the row is drawn from the files it was sent from, and a transcript lookup that finds nothing is tried again on the next drawing.
 - JPEG, GIF and WebP images, and every image in block mode, showed "could not be drawn" on Windows, where there is no `/bin/sh`: the conversion and transcript scripts now run in Git for Windows' bash (`CLAUDE_CODE_GIT_BASH_PATH`, else the default install), with paths a native `magick.exe` opens.
 - Converted images (JPEG, WebP, GIF, PNGs over 2 MiB, block mode) often showed "could not be drawn: ... aborted": the engine drops a drawing when its input changes (a `Read` group finishing), which aborted the conversion it had started, and the failure was kept. Conversions and the transcript lookup now run from a timer outside the drawing and draw the rows again when done; until then a picture keeps its place with `…`.
+- A `Read` group unfolded in place (a click on it in fullscreen) drew none of its pictures: its rows draw their results inline, with no `ToolResult`. The pictures now go under those rows; a standalone row (the ctrl+o transcript) still leaves them to its `ToolResult`.
 - A failed conversion stayed failed for the rest of the session: it is now tried again 5 seconds later, up to 3 times, and a shell found only by a guess is looked for again.
 - The draft tests now pass on Windows, where the engine hands `$.fs` paths on in native form.
 

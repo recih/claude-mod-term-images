@@ -31,6 +31,8 @@ declare module 'claude-code' {
       fileless: string | null
       /** The images in the prompt box's draft, shown above it until it is sent. */
       drafts: TermImagesDraft[]
+      /** The pictures drawn large in place, by id, their `expand` link pressed. */
+      expanded: string[]
     }
   }
 }

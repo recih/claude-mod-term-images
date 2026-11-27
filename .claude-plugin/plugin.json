@@ -41,6 +41,17 @@
       "title": "Max image width (columns)",
       "description": "The widest an inline image is drawn, in terminal columns",
       "default": 64
+    },
+    "icons": {
+      "type": "string",
+      "title": "Link icons",
+      "description": "The icons beside a picture's expand and open links. unicode: ↕ and ↗, in most fonts; nerd-font: Material Design icons, for a Nerd Font; none: the words alone",
+      "default": "unicode",
+      "options": [
+        "unicode",
+        "nerd-font",
+        "none"
+      ]
     }
   }
 }

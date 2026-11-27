@@ -47,6 +47,8 @@ planet() { # file title
 opaque png-large.png 1400 1000 fractal 'PNG' '1400 × 1000 · over 2 MiB'
 # Small PNG, tall: drawn as it is, no conversion.
 opaque png-tall.png 420 700 orchid-indigo 'PNG' '420 × 700 · tall'
+# Tiny PNG: already drawn at its own size, so it offers no expand or view.
+opaque png-small.png 160 100 khaki-sienna 'PNG' '160 × 100'
 opaque jpeg.jpg 900 600 skyblue-navy 'JPEG' '900 × 600' -quality 85
 opaque webp.webp 900 600 gold-firebrick 'WebP' '900 × 600' -quality 85
 opaque gif.gif 600 400 lime-darkgreen 'GIF' '600 × 400'

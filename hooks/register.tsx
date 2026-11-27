@@ -6,15 +6,18 @@ import { decodedSize, fit, fitTiles, fromBase64, imageNumbers, imageSize, parseB
 import type { Box, Size } from './pixels'
 
 type Mode = 'image' | 'blocks' | 'off'
-type Found = { id: string; picture: TermImagesPicture }
+/** A picture to draw, by a stable id; `path` the file it came from, when one is known. */
+type Found = { id: string; picture: TermImagesPicture; path?: string }
 type Png = Size & { data: string }
-type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number }
+type Icons = 'unicode' | 'nerd-font' | 'none'
+type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons }
 
 const modeOverride = atom({ plugin: 'term-images', key: 'mode' } as const, null)
 const imageless = atom({ plugin: 'term-images', key: 'imageless' } as const, null)
 const promptPictures = { plugin: 'term-images', key: 'prompt' } as const
 const fileless = atom({ plugin: 'term-images', key: 'fileless' } as const, null)
 const drafts = atom({ plugin: 'term-images', key: 'drafts' } as const, [])
+const expandedIds = atom({ plugin: 'term-images', key: 'expanded' } as const, [])
 
 /** What an `Image` source takes as bytes. */
 const MAX_PNG_BYTES = 2 * 1024 * 1024
@@ -31,6 +34,21 @@ const CACHE_ENTRIES = 32
 /** How many results of background work stay in memory: a picture's PNG, its fitted copy, its cells. */
 const MADE_ENTRIES = CACHE_ENTRIES * 4
 const MODES: readonly TermImagesMode[] = ['auto', 'image', 'blocks', 'off']
+const ICON_SETS: readonly Icons[] = ['unicode', 'nerd-font', 'none']
+/**
+ * The caption links' words and icons. unicode: arrows most fonts have.
+ * nerd-font: Material Design icons a Nerd Font has (arrow-expand,
+ * arrow-collapse, open-in-new), in the supplementary private use area.
+ */
+const LABELS: Record<Icons, { expand: string; collapse: string; open: string }> = {
+  unicode: { expand: 'expand ↕', collapse: 'collapse ↕', open: 'open ↗' },
+  'nerd-font': {
+    expand: `expand ${String.fromCodePoint(0xf0616)}`,
+    collapse: `collapse ${String.fromCodePoint(0xf0615)}`,
+    open: `open ${String.fromCodePoint(0xf03cc)}`,
+  },
+  none: { expand: 'expand', collapse: 'collapse', open: 'open' },
+}
 
 // base64 on stdin -> converted picture as base64 on stdout.
 // $1 png|bmp; png: $2 the longest side (0 keeps it); bmp: $2 x $3 exactly.
@@ -73,10 +91,12 @@ for f in "$c"/projects/*/"$2".jsonl; do
 done
 exit 1`
 
-let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64 }
+let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64, icons: 'unicode' }
 let detected: Promise<'image' | 'blocks'> | undefined
 let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
+/** Calls whose result has been drawn as a ToolResult of its own, by tool_use_id. */
+const resultRows = new Set<string>()
 /** What `made` made, by key (`png:`, `fit:`, `cells:`, `row:`), oldest first. */
 const madeValues = new Map<string, unknown>()
 /** The keys `made` is making now. */
@@ -106,6 +126,7 @@ export const register: Register = (on, options) => {
     mode: MODES.find(one => one === options.mode) ?? 'auto',
     maxRows: positive(options.maxRows, 16),
     maxColumns: positive(options.maxColumns, 64),
+    icons: ICON_SETS.find(one => one === options.icons) ?? 'unicode',
   }
 
   on('session.start', async ($, e, next) => {
@@ -224,15 +245,13 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     const pictures = await promptImages($, e.requestId, e.props.text)
-    if (/\[Image/.test(e.props.text)) {
-      traceOnce($, `UserMessage ${e.requestId}: ${pictures.length} image(s)`)
-    }
+    traceOnce($, `UserMessage ${e.requestId}: ${pictures.length} image(s), expanded ${String(e.props.isExpanded)}`)
     if (pictures.length === 0) {
       return next(e)
     }
     const found = pictures.map((picture, i) => ({ id: `${e.requestId}#${i}`, picture }))
 
-    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport, e.props.isExpanded)
   })
 
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
@@ -243,22 +262,26 @@ export const register: Register = (on, options) => {
     if (found.length === 0) {
       return next(e)
     }
+    rememberResultRow(e.props.tool_use_id)
     const mode = await modeFor($)
-    traceOnce($, `ToolResult ${e.props.tool} ${e.props.tool_use_id}: ${found.length} image(s), ${mode}`)
+    traceOnce($, `ToolResult ${e.props.tool} ${e.props.tool_use_id}: ${found.length} image(s), ${mode}, expanded ${String(e.props.isExpanded)}`)
     if (mode === 'off') {
       return next(e)
     }
 
-    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport, e.props.isExpanded === true)
   })
 
   // Reads fold into one count line (`Read 2 files`); the pictures go under it.
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    if (e.surface === 'terminal' && e.props.isExpanded) {
+      traceOnce($, `ToolGroup ${e.requestId}: expanded, ${e.props.calls.length} call(s)`)
+    }
     if (e.surface !== 'terminal' || e.props.isExpanded) {
       return next(e)
     }
     const found = e.props.calls.flatMap((call, c) =>
-      call.isErrored ? [] : imagesIn(call.output, call.tool_use_id ?? `${e.requestId}:${c}`),
+      call.isErrored ? [] : imagesIn(call.output, call.tool_use_id ?? `${e.requestId}:${c}`, readPath(call.tool, call.input)),
     )
     if (found.length === 0) {
       return next(e)
@@ -271,6 +294,28 @@ export const register: Register = (on, options) => {
 
     return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
   })
+
+  // A group unfolded in place (a click on it in fullscreen) draws each call as a
+  // ToolUse row with its result inline: no ToolResult, so the pictures go here.
+  // A standalone row (the ctrl+o transcript) has a ToolResult that draws them.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.isExpanded !== true || e.props.isErrored || e.props.output === undefined) {
+      return next(e)
+    }
+    const found = imagesIn(e.props.output, e.props.tool_use_id, readPath(e.props.tool, e.props.input))
+    if (found.length === 0) {
+      return next(e)
+    }
+    const engine = await next(e)
+    const isStandalone = resultRows.has(e.props.tool_use_id)
+    traceOnce($, `ToolUse ${e.props.tool} ${e.props.tool_use_id}: ${found.length} image(s), ${isStandalone ? 'its ToolResult draws them' : 'inline'}`)
+    const mode = await modeFor($)
+    if (isStandalone || mode === 'off') {
+      return engine
+    }
+
+    return withPictures($, $.ui.resolve(e), engine, e.requestId, found, mode, e.viewport)
+  })
 }
 
 async function withPictures(
@@ -281,13 +326,49 @@ async function withPictures(
   found: readonly Found[],
   mode: 'image' | 'blocks',
   viewport: RenderViewport | undefined,
+  isRowExpanded = false,
 ): Promise<RenderElement> {
-  const { Box } = ui
-  const maxColumns = Math.max(8, Math.min(config.maxColumns, (viewport?.columns ?? 80) - 6))
+  const { Box, Markdown } = ui
+  const width = Math.max(8, (viewport?.columns ?? 80) - 6)
+  const small = { columns: Math.min(config.maxColumns, width), rows: config.maxRows }
+  // Large: the terminal's width, and most of its height.
+  const large = { columns: width, rows: Math.max(config.maxRows, (viewport?.rows ?? 40) - 8) }
+  const expanded = await read($, expandedIds)
   const drawn = await Promise.all(
-    found.map(({ id, picture }) =>
-      drawPicture($, ui, site, id, picture, mode, maxColumns, config.maxRows, viewport, found.length),
-    ),
+    found.map(async one => {
+      const isPressed = expanded.includes(one.id)
+      const size = isRowExpanded || isPressed ? large : small
+      const picture = await drawPicture($, ui, site, one.id, one.picture, mode, size.columns, size.rows, viewport, found.length)
+      const links = captionLinks(one)
+      // A picture already drawn at its own size draws no larger: nothing to expand.
+      // Its size is known once converted; the redraw after adds the link.
+      const png = normalized($, one.id, one.picture)
+      const canGrow = png !== null && png !== undefined && !isSameBox(fit(png, small.columns, small.rows), fit(png, large.columns, large.rows))
+      // Outside fullscreen the terminal reports no clicks: only a link to a file
+      // stays, which a ctrl+click lets the terminal open itself.
+      const isClickable = viewport?.isFullscreen !== false
+      const labels = LABELS[config.icons]
+      const parts = [
+        // The row's own expansion (ctrl+o) leaves nothing to toggle.
+        ...(canGrow && !isRowExpanded && isClickable ? [`[${isPressed ? labels.collapse : labels.expand}](${links.expand})`] : []),
+        ...(isClickable || one.path !== undefined ? [`[${labels.open}](${links.open})`] : []),
+      ]
+
+      return (
+        <Box key={one.id} flexDirection="column">
+          {picture}
+          {parts.length > 0 ? (
+            <Markdown
+              key={`caption:${one.id}`}
+              dimColor
+              text={parts.join(' · ')}
+              pressableLinks={[links.expand, links.open]}
+              onLinkPress={link => pressCaption($, one, links, link.href)}
+            />
+          ) : null}
+        </Box>
+      )
+    }),
   )
 
   return (
@@ -299,6 +380,99 @@ async function withPictures(
       </Box>
     </Box>
   )
+}
+
+type CaptionLinks = { expand: string; open: string }
+
+function rememberResultRow(id: string): void {
+  resultRows.add(id)
+  for (const oldest of resultRows) {
+    if (resultRows.size <= CACHE_ENTRIES * 8) {
+      break
+    }
+    resultRows.delete(oldest)
+  }
+}
+
+function isSameBox(a: Box, b: Box): boolean {
+  return a.columns === b.columns && a.rows === b.rows
+}
+
+/**
+ * A picture's caption links. `open` is the file's own URL when its file is
+ * known, so a terminal that opens links itself (a ctrl+click) opens it too.
+ * The others are fragments: drawn as links (a scheme of our own would be
+ * drawn with its URL beside it), and a terminal opening one opens nothing.
+ */
+function captionLinks(one: Found): CaptionLinks {
+  const id = encodeURIComponent(one.id)
+
+  return {
+    expand: `#term-images-expand-${id}`,
+    open: one.path === undefined ? `#term-images-open-${id}` : fileUrl(one.path),
+  }
+}
+
+function fileUrl(path: string): string {
+  const slashed = path.replace(/\\/g, '/')
+
+  return encodeURI(/^[A-Za-z]:/.test(slashed) ? `file:///${slashed}` : `file://${slashed}`)
+}
+
+/** A click on a caption link (where the terminal reports clicks: fullscreen). */
+async function pressCaption($: EngineInterface, one: Found, links: CaptionLinks, href: string): Promise<void> {
+  if (href === links.expand) {
+    await update($, expandedIds, list => (list.includes(one.id) ? list.filter(id => id !== one.id) : [...list, one.id]))
+  } else if (href === links.open) {
+    await openPicture($, one)
+  }
+}
+
+/** Opens the picture in the system's default viewer: its file, or a copy of its bytes. */
+async function openPicture($: EngineInterface, one: Found): Promise<void> {
+  try {
+    const path = one.path ?? (await savedCopy($, one))
+    const platform = (await $.session.info().catch(() => undefined))?.platform
+    const argv =
+      platform === 'windows'
+        ? ['explorer.exe', path.replace(/\//g, '\\')]
+        : platform === 'macos'
+          ? ['open', path]
+          : ['xdg-open', path]
+    const ran = await $.process.run(argv, { timeoutMs: 10_000 })
+    // explorer.exe answers 1 when it has opened the file.
+    if (ran.exitCode !== 0 && platform !== 'windows') {
+      throw new Error(`${argv[0]}: ${ran.stderr.trim() || `exit ${ran.exitCode}`}`)
+    }
+    trace($, `open ${one.id}: ${path}`)
+  } catch (error) {
+    $.ui.log(`term-images: could not open the picture: ${briefly(error)}`)
+  }
+}
+
+// base64 on stdin -> the file $1, its folder made.
+const SAVE = `set -e
+p=$1
+if command -v cygpath >/dev/null 2>&1; then p=$(cygpath -u "$p"); fi
+mkdir -p "$(dirname "$p")"
+base64 -d > "$p" 2>/dev/null || base64 -D > "$p"`
+
+/** The picture's bytes as a file in the temp folder, for a viewer to open. */
+async function savedCopy($: EngineInterface, one: Found): Promise<string> {
+  const base = ((await $.env.get('TEMP')) ?? (await $.env.get('TMPDIR')) ?? '/tmp').replace(/[\\/]+$/, '')
+  const format = FORMATS.find(each => MEDIA_TYPES[each] === one.picture.mediaType) ?? 'png'
+  const path = `${base}/term-images/${one.id.replace(/[^\w-]/g, '_')}.${format}`
+  const sh = await shellFor($)
+  const ran = await $.process
+    .run([sh, '-c', SAVE, 'term-images', path], { stdin: one.picture.data, timeoutMs: 20_000 })
+    .catch((error: unknown) => {
+      throw new Error(`${sh}: ${briefly(error)}`)
+    })
+  if (ran.exitCode !== 0) {
+    throw new Error(`${sh}: ${ran.stderr.trim() || `exit ${ran.exitCode}`}`)
+  }
+
+  return path
 }
 
 async function drawPicture(
@@ -653,11 +827,22 @@ function topLevelImages(content: unknown): TermImagesPicture[] {
 }
 
 /** Every image in a tool's result, however that tool spells one. */
-function imagesIn(output: unknown, id: string): Found[] {
+function imagesIn(output: unknown, id: string, path?: string): Found[] {
   const pictures: TermImagesPicture[] = []
   collect(output, pictures, 0)
 
-  return pictures.map((picture, i) => ({ id: `${id}#${i}`, picture }))
+  // A path names the one file a Read read; several pictures came from elsewhere.
+  return pictures.map((picture, i) => ({ id: `${id}#${i}`, picture, ...(path !== undefined && pictures.length === 1 ? { path } : {}) }))
+}
+
+/** The file a Read call read, from its input. */
+function readPath(tool: string, input: unknown): string | undefined {
+  if (tool !== 'Read' || input === null || typeof input !== 'object') {
+    return undefined
+  }
+  const path = (input as { file_path?: unknown }).file_path
+
+  return typeof path === 'string' && path !== '' ? path : undefined
 }
 
 function collect(value: unknown, into: TermImagesPicture[], depth: number): void {
