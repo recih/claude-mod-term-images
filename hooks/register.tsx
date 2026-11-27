@@ -30,6 +30,8 @@ const MODES: readonly TermImagesMode[] = ['auto', 'image', 'blocks', 'off']
 // $1 png|bmp; png: $2 the longest side (0 keeps it); bmp: $2 x $3 exactly.
 const CONVERT = `set -e
 d=$(mktemp -d "\${TMPDIR:-/tmp}/term-images.XXXXXX"); trap 'rm -rf "$d"' EXIT
+# Git Bash on Windows: a native magick.exe opens C:/... paths, not /tmp/...
+if command -v cygpath >/dev/null 2>&1; then d=$(cygpath -m "$d"); fi
 base64 -d > "$d/in" 2>/dev/null || base64 -D > "$d/in"
 if command -v sips >/dev/null 2>&1; then
   if [ "$1" = png ]; then
@@ -58,13 +60,16 @@ const MEDIA_TYPES: Record<TermImagesFormat, string> = {
 
 // The transcript lines that hold row $1 of session $2 (for a resumed session,
 // whose rows were loaded rather than appended).
-const FIND_ROW = `for f in "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$2".jsonl; do
+const FIND_ROW = `c="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if command -v cygpath >/dev/null 2>&1; then c=$(cygpath -u "$c"); fi
+for f in "$c"/projects/*/"$2".jsonl; do
   [ -f "$f" ] && grep -F "\\"uuid\\":\\"$1" "$f" && exit 0
 done
 exit 1`
 
 let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64 }
 let detected: Promise<'image' | 'blocks'> | undefined
+let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
 const transcriptPrompts = new Map<string, Promise<TermImagesPicture[]>>()
 const pngs = new Map<string, Promise<Png | null>>()
@@ -82,6 +87,9 @@ let lookingFor: string | undefined
 let draftLooks = 0
 const draftSizes = new Map<string, TermImagesDraft['size']>()
 const draftBytes = new Map<string, Promise<TermImagesPicture | null>>()
+/** The cached file of each `[Image #N]` sent from this process, for the session in `sentSession`. */
+const sentFiles = new Map<number, { path: string; format: TermImagesFormat }>()
+let sentSession: string | undefined
 
 export const register: Register = (on, options) => {
   config = {
@@ -126,7 +134,19 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if ((await read($, drafts)).length > 0) {
+    const list = await read($, drafts)
+    if (list.length > 0) {
+      // The sent row is drawn from these files when nothing else has its images.
+      const session = await $.session.id()
+      if (sentSession !== session) {
+        sentSession = session
+        sentFiles.clear()
+      }
+      for (const one of list) {
+        if (one.path !== null && one.format !== null) {
+          sentFiles.set(one.n, { path: one.path, format: one.format })
+        }
+      }
       await update($, drafts, () => [])
     }
 
@@ -344,25 +364,35 @@ async function checkDraft($: EngineInterface): Promise<void> {
 }
 
 // Claude Code keeps each pasted image as <temp root>/<project>/<session>/images/
-// <n>.<ext>, the temp root <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid> (claude-0
-// where there is no uid). The project folder is named after a directory that
-// may since have moved, so the session's folder is found by its id.
+// <n>.<ext>. The temp root is <CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid> (claude-0
+// where there is no uid), and on Windows, which has no uid, <TEMP>\claude.
+// The project folder is named after a directory that may since have moved, so
+// the session's folder is found by its id.
 async function imagesDir($: EngineInterface): Promise<string | undefined> {
   const session = await $.session.id()
   if (imagesAt?.session === session) {
     return imagesAt.dir
   }
-  const base = ((await $.env.get('CLAUDE_CODE_TMPDIR')) ?? '/tmp').replace(/[\\/]+$/, '')
-  for (const root of await dirsIn($, base)) {
-    if (!root.startsWith('claude-')) {
+  const chosen = await $.env.get('CLAUDE_CODE_TMPDIR')
+  const bases = chosen !== undefined ? [chosen] : ['/tmp', await $.env.get('TEMP'), await $.env.get('TMP')]
+  const seen = new Set<string>()
+  for (const one of bases) {
+    const base = one?.replace(/[\\/]+$/, '')
+    if (base === undefined || base === '' || seen.has(base)) {
       continue
     }
-    for (const project of await dirsIn($, `${base}/${root}`)) {
-      const dir = `${base}/${root}/${project}/${session}/images`
-      if (await $.fs.exists(dir)) {
-        imagesAt = { session, dir }
-        trace($, `pasted images: ${dir}`)
-        return dir
+    seen.add(base)
+    for (const root of await dirsIn($, base)) {
+      if (root !== 'claude' && !root.startsWith('claude-')) {
+        continue
+      }
+      for (const project of await dirsIn($, `${base}/${root}`)) {
+        const dir = `${base}/${root}/${project}/${session}/images`
+        if (await $.fs.exists(dir)) {
+          imagesAt = { session, dir }
+          trace($, `pasted images: ${dir}`)
+          return dir
+        }
       }
     }
   }
@@ -441,18 +471,21 @@ async function draftPicture(
     return <Image key={key} source={source} columns={box.columns} rows={box.rows} alt={`[Image #${one.n}]`} />
   }
   // Another format, half blocks, or a terminal that cannot read the file: its bytes, converted.
-  const { path, format } = one
-  const picture = await cached(draftBytes, path, () =>
+  const picture = await fileBytes($, one.path, one.format)
+  if (picture === null) {
+    return blank
+  }
+
+  return drawPicture($, ui, site, `draft:${one.path}`, picture, mode, box.columns, box.rows, viewport, share)
+}
+
+function fileBytes($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
+  return cached(draftBytes, path, () =>
     $.fs.read(path, { as: 'bytes' }).then(
       ({ base64 }) => ({ mediaType: MEDIA_TYPES[format], data: base64 }),
       () => null,
     ),
   )
-  if (picture === null) {
-    return blank
-  }
-
-  return drawPicture($, ui, site, `draft:${path}`, picture, mode, box.columns, box.rows, viewport, share)
 }
 
 async function modeFor($: EngineInterface): Promise<Mode> {
@@ -514,8 +547,34 @@ async function promptImages(
     })
     transcriptPrompts.set(id, looked)
   }
+  const found = await looked
+  if (found.length > 0) {
+    return found
+  }
+  // Not in the transcript (yet, or it cannot be read): look again next drawing.
+  if (transcriptPrompts.get(id) === looked) {
+    transcriptPrompts.delete(id)
+  }
 
-  return looked
+  return sentImages($, text)
+}
+
+/**
+ * The row's `[Image #N]` images from the files they were sent from: what is
+ * left when its append went unseen (another mod ahead did not pass it on).
+ */
+async function sentImages($: EngineInterface, text: string): Promise<TermImagesPicture[]> {
+  if (sentFiles.size === 0 || sentSession !== (await $.session.id())) {
+    return []
+  }
+  const pictures = await Promise.all(
+    imageNumbers(text).map(n => {
+      const file = sentFiles.get(n)
+      return file === undefined ? null : fileBytes($, file.path, file.format)
+    }),
+  )
+
+  return pictures.filter((one): one is TermImagesPicture => one !== null)
 }
 
 async function fromTranscript($: EngineInterface, id: string): Promise<TermImagesPicture[]> {
@@ -525,7 +584,7 @@ async function fromTranscript($: EngineInterface, id: string): Promise<TermImage
 /** The transcript's prompt row with images under `id` (or the id it is drawn under). */
 async function findRow($: EngineInterface, id: string): Promise<TranscriptRow | undefined> {
   const session = await $.session.id()
-  const { exitCode, stdout } = await $.process.run(['/bin/sh', '-c', FIND_ROW, 'term-images', rowKey(id), session])
+  const { exitCode, stdout } = await $.process.run([await shellFor($), '-c', FIND_ROW, 'term-images', rowKey(id), session])
   if (exitCode !== 0) {
     return undefined
   }
@@ -695,7 +754,7 @@ function rasterCells($: EngineInterface, id: string, png: Png, box: Box): Promis
 
 async function convert($: EngineInterface, data: string, args: readonly string[]): Promise<string> {
   const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process.run(
-    ['/bin/sh', '-c', CONVERT, 'term-images', ...args],
+    [await shellFor($), '-c', CONVERT, 'term-images', ...args],
     { stdin: data, timeoutMs: 20_000 },
   )
   if (exitCode !== 0 || isStdoutTruncated) {
@@ -703,6 +762,31 @@ async function convert($: EngineInterface, data: string, args: readonly string[]
   }
 
   return stdout.trim()
+}
+
+/** The POSIX shell the scripts run in: /bin/sh, and on Windows Git for Windows' bash, which Claude Code needs there. */
+function shellFor($: EngineInterface): Promise<string> {
+  shell ??= findShell($)
+
+  return shell
+}
+
+async function findShell($: EngineInterface): Promise<string> {
+  const info = await $.session.info().catch(() => undefined)
+  if (info?.platform !== 'windows') {
+    return '/bin/sh'
+  }
+  const programFiles = (await $.env.get('ProgramFiles')) ?? 'C:\\Program Files'
+  const candidates = [await $.env.get('CLAUDE_CODE_GIT_BASH_PATH'), `${programFiles}\\Git\\bin\\bash.exe`]
+  for (const one of candidates) {
+    if (one !== undefined && one !== '' && (await $.fs.exists(one).catch(() => false))) {
+      trace($, `shell: ${one}`)
+      return one
+    }
+  }
+  trace($, 'shell: no Git Bash found, trying bash on PATH')
+
+  return 'bash'
 }
 
 function cached<T>(table: Map<string, Promise<T>>, key: string, make: () => Promise<T>): Promise<T> {

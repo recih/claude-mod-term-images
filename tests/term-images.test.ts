@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, SessionInfo } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
 import { fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, tileBox, toBase64, toCells } from '../hooks/pixels'
@@ -126,6 +126,32 @@ describe('drawing', () => {
     }
     await ui.unmount()
   })
+
+  test('on Windows a JPEG is converted in Git Bash, not /bin/sh', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const bash = 'D:\\Git\\bin\\bash.exe'
+    const shells: string[] = []
+    on('session.info', () => ({ value: { platform: 'windows' } as SessionInfo }))
+    on('env.get', ($, e) => ({ value: e.name === 'CLAUDE_CODE_GIT_BASH_PATH' ? bash : undefined }))
+    on('fs.exists', ($, e) => ({ value: e.path === bash }))
+    on('process.run', ($, e) => {
+      shells.push(e.argv[0] ?? '')
+      return { value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+    const jpeg = { type: 'image', file: { base64: toBase64(jpegHead(2, 2)), type: 'image/jpeg' } }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: { tool_use_id: 'toolu_6', tool: 'Read', output: jpeg, isErrored: false },
+      viewport: VIEWPORT,
+    })
+    const image = await ui.find({ type: 'Image', key: 'toolu_6#0' })
+    expect((image?.props.source as { png?: string } | undefined)?.png).toBe(PNG_1)
+    expect(shells).toEqual([bash])
+    await ui.unmount()
+  })
+
   test('off leaves the engine row alone', { options: { mode: 'off' } }, async ($, on) => {
     engine(on)
     const ui = await $.ui.mount({
@@ -158,23 +184,34 @@ describe('drafts', () => {
 
   // Claude Code's image cache beneath the plugin: CLAUDE_CODE_TMPDIR is /tmp/t,
   // a stray file and another project's folder beside this session's.
-  function cache(on: On, files: Record<string, Uint8Array>): void {
+  // The engine hands $.fs paths on as the platform writes them (C:\tmp\t on
+  // Windows): the mocks match them without drive or backslashes.
+  const posix = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
+  const is = (path: string, want: string): boolean => posix(path).endsWith(posix(want))
+
+  type Layout = { env: Record<string, string>; base: string; root: string; project: string }
+  const UNIX: Layout = { env: { CLAUDE_CODE_TMPDIR: '/tmp/t' }, base: '/tmp/t', root: 'claude-501', project: '-work' }
+
+  function cache(on: On, files: Record<string, Uint8Array>, layout: Layout = UNIX): void {
+    const { env, base, root, project } = layout
+    const dir = `${base}/${root}/${project}/sess-1/images`
     const entry = { size: 0, mtimeMs: 0, isLink: false }
     on('command.register', () => ({ value: { command: 'term-images' } }))
     on('session.start', () => ({ cwd: '/work' }))
     on('session.id', () => ({ value: 'sess-1' }))
-    on('env.get', ($, e) => ({ value: e.name === 'CLAUDE_CODE_TMPDIR' ? '/tmp/t' : undefined }))
+    on('env.get', ($, e) => ({ value: env[e.name] }))
     on('fs.list', ($, e) => ({
-      value:
-        e.path === '/tmp/t'
-          ? [{ name: 'claude-501', kind: 'dir', ...entry }, { name: 'notes.txt', kind: 'file', ...entry }]
-          : e.path === '/tmp/t/claude-501'
-            ? [{ name: '-other', kind: 'dir', ...entry }, { name: '-work', kind: 'dir', ...entry }]
-            : [],
+      value: is(e.path, base)
+        ? [{ name: root, kind: 'dir', ...entry }, { name: 'notes.txt', kind: 'file', ...entry }]
+        : is(e.path, `${base}/${root}`)
+          ? [{ name: '-other', kind: 'dir', ...entry }, { name: project, kind: 'dir', ...entry }]
+          : [],
     }))
-    on('fs.exists', ($, e) => ({ value: e.path === DIR || e.path in files }))
+    const fileAt = (path: string): Uint8Array | undefined =>
+      Object.entries(files).find(([name]) => is(path, name))?.[1]
+    on('fs.exists', ($, e) => ({ value: is(e.path, dir) || fileAt(e.path) !== undefined }))
     on('fs.read', ($, e) => {
-      const bytes = files[e.path]
+      const bytes = fileAt(e.path)
       return bytes === undefined ? { deny: 'ENOENT' } : { value: { base64: toBase64(bytes) } }
     })
   }
@@ -203,7 +240,49 @@ describe('drafts', () => {
     await after.unmount()
   })
 
-  test('a pasted JPEG is converted for its tile', { options: { mode: 'image' } }, async ($, on) => {
+  test('on Windows the cache is found under TEMP, in a folder named claude', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    // No CLAUDE_CODE_TMPDIR, no uid: <TEMP>\claude\<project>\<session>\images.
+    const temp = 'C:/Users/a/AppData/Local/Temp'
+    const dir = `${temp}/claude/219a336e386cbb9c/sess-1/images`
+    on('prompt.read', () => ({ value: { text: '[Image #1]', cursor: 10 } }))
+    cache(on, { [`${dir}/1.png`]: pngHead(800, 400) }, { env: { TEMP: `${temp}/` }, base: temp, root: 'claude', project: '219a336e386cbb9c' })
+
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+    await clock.advance(200)
+    const band = await $.ui.mount({ plugin: 'term-images', surface: 'terminal', component: 'AbovePrompt', props: BAND, viewport: VIEWPORT })
+    expect((await band.find({ type: 'Image', key: 'draft-1' }))?.props).toMatchObject({ source: { file: `${dir}/1.png` } })
+    await band.unmount()
+  })
+
+  test('a sent paste whose append went unseen draws from the file it was sent from', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const text = '[Image #1] what is this?'
+    on('prompt.read', () => ({ value: { text, cursor: text.length } }))
+    cache(on, { [`${DIR}/1.png`]: fromBase64(PNG_1) })
+    // The transcript has no such row (yet).
+    on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+    on('prompt.submit', ($, e) => ({ text: e.text }))
+
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+    await clock.advance(200)
+    await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'UserMessage',
+      requestId: 'sent-row',
+      props: { text, origin: { kind: 'composer' }, isExpanded: false },
+      viewport: VIEWPORT,
+    })
+    const image = await ui.find({ type: 'Image', key: 'sent-row#0' })
+    expect((image?.props.source as { png?: string } | undefined)?.png).toBe(PNG_1)
+    await ui.unmount()
+  })
+
+  test('a pasted JPEG is converted for its tile',{ options: { mode: 'image' } }, async ($, on) => {
     engine(on)
     const clock = mock.clock(on)
     on('prompt.read', () => ({ value: { text: '[Image #3]', cursor: 10 } }))

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- A plugin icon (`.claude-plugin/icon.png`).
+
+### Fixed
+
+- Pasted images showed "no preview" on Windows: Claude Code's image cache is now found under `%TEMP%\claude` as well as `/tmp/claude-<uid>`.
+- Sent pastes stayed blank when another mod ahead did not pass `session.append` on: the row is drawn from the files it was sent from, and a transcript lookup that finds nothing is tried again on the next drawing.
+- JPEG, GIF and WebP images, and every image in block mode, showed "could not be drawn" on Windows, where there is no `/bin/sh`: the conversion and transcript scripts now run in Git for Windows' bash (`CLAUDE_CODE_GIT_BASH_PATH`, else the default install), with paths a native `magick.exe` opens.
+- The draft tests now pass on Windows, where the engine hands `$.fs` paths on in native form.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
