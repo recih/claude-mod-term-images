@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end check in a real Claude Code session, driven through herdr-core's `hc`:
 # starts `claude --plugin-dir <this checkout>` in a background terminal, has it
-# Read test images, then checks what the terminal shows and what the mod logged.
+# Read test images and name one in a reply, then checks what the terminal shows
+# and what the mod logged.
 #
 #   scripts/e2e.sh                       # images made by scripts/test-images.sh
 #   scripts/e2e.sh test-images/generated/jpeg.jpg  # these files instead
+#   MENTIONED=path/to/a.png scripts/e2e.sh         # this file named in the reply
 #
 # Needs `hc` (on PATH, or set HC=...) and `claude`. It starts a real session,
 # which uses your account. hc's terminals draw no kitty graphics, so the mod
@@ -45,18 +47,28 @@ sleep 3
 failed=$(grep -c 'could not be drawn' "$work/screen.txt" || true)
 pending=$(grep -c ': …\]' "$work/screen.txt" || true)
 cells=$(grep -c '▀' "$work/screen.txt" || true)
-errors=$(grep -a -E 'term-images: (png|scale|raster|transcript) ' "$log" || true)
+
+# A reply that names an image file draws it under the reply's text.
+mentioned=${MENTIONED:-test-images/generated/png-tall.png}
+echo "naming in a reply: $mentioned"
+"$hc" send "$name" "Without using any tool, reply with exactly this one line: the picture is at \`$mentioned\`" >/dev/null
+"$hc" wait "$name" --timeout 120 >/dev/null
+sleep 3
+"$hc" read "$name" --lines 400 >"$work/screen-reply.txt"
+replied=$(grep -a -c -E 'term-images: AssistantMessage .*: 1 image path\(s\), 1 on disk, 0 being looked for' "$log" || true)
+errors=$(grep -a -E 'term-images: (png|scale|raster|transcript|mention)[: ]' "$log" || true)
 
 echo "rows of half-block cells: $cells"
 echo "could not be drawn:       $failed"
 echo "still converting:         $pending"
+echo "reply's file found:       $replied"
 if [ -n "$errors" ]; then
   echo "errors in the debug log:"
   printf '%s\n' "$errors" | cut -c1-240
 fi
-echo "screen: $work/screen.txt"
+echo "screen: $work/screen.txt, after the reply: $work/screen-reply.txt"
 
-if [ "$failed" -eq 0 ] && [ "$pending" -eq 0 ] && [ "$cells" -gt 0 ] && [ -z "$errors" ]; then
+if [ "$failed" -eq 0 ] && [ "$pending" -eq 0 ] && [ "$cells" -gt 0 ] && [ "$replied" -gt 0 ] && [ -z "$errors" ]; then
   echo "PASS"
 else
   grep -E 'could not be drawn|: …\]' "$work/screen.txt" | cut -c1-240 || true

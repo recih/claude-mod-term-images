@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, ImageSource, Register, RenderElement, RenderViewport } from 'claude-code'
 
 import type { TermImagesDraft, TermImagesFormat, TermImagesMode, TermImagesPicture } from '../types'
+import { fileName, imageMentions, resolveMention, shortened, textWidth } from './mentions'
+import type { Mention } from './mentions'
 import { decodedSize, fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, pngSize, toCells } from './pixels'
 import type { Box, Size } from './pixels'
 
@@ -10,7 +12,7 @@ type Mode = 'image' | 'blocks' | 'off'
 type Found = { id: string; picture: TermImagesPicture; path?: string }
 type Png = Size & { data: string }
 type Icons = 'unicode' | 'nerd-font' | 'none'
-type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons }
+type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons; assistantImages: boolean }
 
 const modeOverride = atom({ plugin: 'term-images', key: 'mode' } as const, null)
 const imageless = atom({ plugin: 'term-images', key: 'imageless' } as const, null)
@@ -33,19 +35,28 @@ const MAX_RETRIES = 3
 const CACHE_ENTRIES = 32
 /** How many results of background work stay in memory: a picture's PNG, its fitted copy, its cells. */
 const MADE_ENTRIES = CACHE_ENTRIES * 4
+/** How many of the image files a reply names are drawn under it; the rest are counted. */
+const MAX_MENTIONED = 6
+/**
+ * The longest side a named file over 4 MiB (more than `$.fs.read` takes) is
+ * shrunk to: 800 x 800 at 8 bits with alpha is 2.4 MiB raw, so even noise
+ * stays under what a process answers (4 MiB of base64), and near what an
+ * Image takes (2 MiB) without another conversion.
+ */
+const SHRUNK_SIDE = 800
 const MODES: readonly TermImagesMode[] = ['auto', 'image', 'blocks', 'off']
 const ICON_SETS: readonly Icons[] = ['unicode', 'nerd-font', 'none']
 /**
- * The caption links' words and icons. unicode: arrows most fonts have.
- * nerd-font: Material Design icons a Nerd Font has (arrow-expand,
- * arrow-collapse, open-in-new), in the supplementary private use area.
+ * The caption links' icons. unicode: arrows most fonts have. nerd-font:
+ * Material Design icons a Nerd Font has (arrow-expand, arrow-collapse,
+ * open-in-new), in the supplementary private use area. none: words.
  */
 const LABELS: Record<Icons, { expand: string; collapse: string; open: string }> = {
-  unicode: { expand: 'expand ↕', collapse: 'collapse ↕', open: 'open ↗' },
+  unicode: { expand: '↕', collapse: '↕', open: '↗' },
   'nerd-font': {
-    expand: `expand ${String.fromCodePoint(0xf0616)}`,
-    collapse: `collapse ${String.fromCodePoint(0xf0615)}`,
-    open: `open ${String.fromCodePoint(0xf03cc)}`,
+    expand: String.fromCodePoint(0xf0616),
+    collapse: String.fromCodePoint(0xf0615),
+    open: String.fromCodePoint(0xf03cc),
   },
   none: { expand: 'expand', collapse: 'collapse', open: 'open' },
 }
@@ -91,7 +102,7 @@ for f in "$c"/projects/*/"$2".jsonl; do
 done
 exit 1`
 
-let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64, icons: 'unicode' }
+let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64, icons: 'unicode', assistantImages: true }
 let detected: Promise<'image' | 'blocks'> | undefined
 let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
@@ -127,6 +138,7 @@ export const register: Register = (on, options) => {
     maxRows: positive(options.maxRows, 16),
     maxColumns: positive(options.maxColumns, 64),
     icons: ICON_SETS.find(one => one === options.icons) ?? 'unicode',
+    assistantImages: options.assistantImages !== false && options.assistantImages !== 'false',
   }
 
   on('session.start', async ($, e, next) => {
@@ -316,6 +328,128 @@ export const register: Register = (on, options) => {
 
     return withPictures($, $.ui.resolve(e), engine, e.requestId, found, mode, e.viewport)
   })
+
+  // Image files a reply names (`out/cat.png`), found on disk: drawn under its text.
+  // A summary of the text is left alone: the text it stands for draws them.
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || !config.assistantImages || e.props.isSummary === true) {
+      return next(e)
+    }
+    const mentions = imageMentions(e.props.text)
+    if (mentions.length === 0) {
+      return next(e)
+    }
+    const mode = await modeFor($)
+    if (mode === 'off') {
+      return next(e)
+    }
+    const files = await mentionedFiles($, mentions)
+    // A file not there (yet, or at all) takes no place; one still being read keeps its turn.
+    const there = files.filter(one => one.picture !== null)
+    const shown = there.slice(0, MAX_MENTIONED)
+    const more = there.length - shown.length
+    const found = shown.flatMap(({ path, picture }) =>
+      picture === null || picture === undefined ? [] : [{ id: `${e.requestId}@${path}`, picture, path }],
+    )
+    const reading = files.filter(one => one.picture === undefined).length
+    traceOnce($, `AssistantMessage ${e.requestId}: ${mentions.length} image path(s), ${there.length - reading} on disk, ${reading} being looked for`)
+    if (found.length === 0) {
+      return next(e)
+    }
+    const ui = $.ui.resolve(e)
+    const drawn = await withPictures($, ui, await next(e), e.requestId, found, mode, e.viewport)
+    if (more === 0) {
+      return drawn
+    }
+    const { Box, Text } = ui
+
+    return (
+      <Box flexDirection="column">
+        {drawn}
+        <Box marginLeft={2}>
+          <Text dimColor>{`+${more} more`}</Text>
+        </Box>
+      </Box>
+    )
+  })
+}
+
+/**
+ * The files a reply names, resolved from the session's folder, each with its
+ * bytes: null where there is no such file, undefined while it is read.
+ */
+async function mentionedFiles(
+  $: EngineInterface,
+  mentions: readonly Mention[],
+): Promise<{ path: string; picture: TermImagesPicture | null | undefined }[]> {
+  const [cwd, home, info] = await Promise.all([
+    $.session.cwd(),
+    $.env.get('HOME').then(async value => value ?? (await $.env.get('USERPROFILE'))),
+    $.session.info().catch(() => undefined),
+  ])
+  const place = { cwd, home, isWindows: info?.platform === 'windows' }
+  const seen = new Set<string>()
+
+  return mentions.flatMap(({ path, format }) => {
+    const resolved = resolveMention(path, place)
+    if (seen.has(resolved)) {
+      return []
+    }
+    seen.add(resolved)
+    // A missing file is looked for again a while later: a reply often names a
+    // file a moment before a command writes it.
+    const picture = made($, `mention:${resolved}`, () => readMentioned($, resolved, format), value => value === null)
+
+    return [{ path: resolved, picture }]
+  })
+}
+
+async function readMentioned($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
+  if (!(await $.fs.exists(path).catch(() => false))) {
+    return null
+  }
+  const data = await $.fs.read(path, { as: 'bytes' }).then(
+    ({ base64 }) => base64,
+    (error: unknown) => {
+      trace($, `shrinking ${path}, not read whole: ${briefly(error)}`)
+      return undefined
+    },
+  )
+  if (data !== undefined) {
+    return { mediaType: MEDIA_TYPES[format], data }
+  }
+  // Past what $.fs.read takes (4 MiB): a smaller PNG of it, made from the file.
+  try {
+    return { mediaType: 'image/png', data: await shrinkFile($, path, SHRUNK_SIDE) }
+  } catch (error) {
+    trace($, `mention ${path}: ${briefly(error)}`)
+    return null
+  }
+}
+
+// The file $1 -> a PNG of it, its longest side at most $2, as base64 on stdout.
+const SHRINK = `set -e
+d=$(mktemp -d "\${TMPDIR:-/tmp}/term-images.XXXXXX"); trap 'rm -rf "$d"' EXIT
+f=$1
+# Git Bash on Windows: a native magick.exe opens C:/... paths, not /tmp/...
+if command -v cygpath >/dev/null 2>&1; then d=$(cygpath -m "$d"); f=$(cygpath -m "$f"); fi
+if command -v sips >/dev/null 2>&1; then sips -s format png -Z "$2" "$f" --out "$d/out" >/dev/null
+elif command -v magick >/dev/null 2>&1; then magick "$f[0]" -resize "$2x$2>" -depth 8 "png:$d/out"
+else echo "neither sips nor ImageMagick is installed" >&2; exit 3; fi
+base64 < "$d/out" | tr -d '\\n'`
+
+async function shrinkFile($: EngineInterface, path: string, side: number): Promise<string> {
+  const sh = await shellFor($)
+  const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process
+    .run([sh, '-c', SHRINK, 'term-images', path, String(side)], { timeoutMs: 20_000 })
+    .catch((error: unknown) => {
+      throw new Error(`${sh}: ${briefly(error)}`)
+    })
+  if (exitCode !== 0 || isStdoutTruncated) {
+    throw new Error(`${sh}: ${stderr.trim().slice(0, 200) || (isStdoutTruncated ? 'too large' : `exit ${exitCode}`)}`)
+  }
+
+  return stdout.trim()
 }
 
 async function withPictures(
@@ -347,21 +481,22 @@ async function withPictures(
       // Outside fullscreen the terminal reports no clicks: only a link to a file
       // stays, which a ctrl+click lets the terminal open itself.
       const isClickable = viewport?.isFullscreen !== false
-      const labels = LABELS[config.icons]
-      const parts = [
+      const text = captionText(one, links, {
         // The row's own expansion (ctrl+o) leaves nothing to toggle.
-        ...(canGrow && !isRowExpanded && isClickable ? [`[${isPressed ? labels.collapse : labels.expand}](${links.expand})`] : []),
-        ...(isClickable || one.path !== undefined ? [`[${labels.open}](${links.open})`] : []),
-      ]
+        canExpand: canGrow && !isRowExpanded && isClickable,
+        isPressed,
+        canOpen: isClickable || one.path !== undefined,
+        columns: png === null || png === undefined ? size.columns : fit(png, size.columns, size.rows).columns,
+      })
 
       return (
         <Box key={one.id} flexDirection="column">
           {picture}
-          {parts.length > 0 ? (
+          {text !== '' ? (
             <Markdown
               key={`caption:${one.id}`}
               dimColor
-              text={parts.join(' · ')}
+              text={text}
               pressableLinks={[links.expand, links.open]}
               onLinkPress={link => pressCaption($, one, links, link.href)}
             />
@@ -383,6 +518,36 @@ async function withPictures(
 }
 
 type CaptionLinks = { expand: string; open: string }
+
+/**
+ * A picture's caption: one link opening it, its file's name (cut to the
+ * picture's width) with the open icon, then the expand icon: `cat.png ↗ ↕`.
+ * A picture with no file has the icons alone. With icons none, words, and
+ * the name alone opens it: `cat.png · expand`, or `open · expand`.
+ */
+function captionText(
+  one: Found,
+  links: CaptionLinks,
+  how: { canExpand: boolean; isPressed: boolean; canOpen: boolean; columns: number },
+): string {
+  const labels = LABELS[config.icons]
+  const separator = config.icons === 'none' ? ' · ' : ' '
+  const expand = how.isPressed ? labels.collapse : labels.expand
+  // An icon may take two columns where its font draws it wide.
+  const labelWidth = (label: string): number => (config.icons === 'none' ? textWidth(label) : 2)
+  const expandWidth = how.canExpand ? separator.length + labelWidth(expand) : 0
+  const name =
+    one.path === undefined ? undefined : shortened(fileName(one.path), Math.max(8, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
+  // Words need no "open" beside a name: the name is the link. An icon marks it as one.
+  const open = name === undefined ? labels.open : config.icons === 'none' ? escapeMarkdown(name) : `${escapeMarkdown(name)} ${labels.open}`
+
+  return [...(how.canOpen ? [`[${open}](${links.open})`] : []), ...(how.canExpand ? [`[${expand}](${links.expand})`] : [])].join(separator)
+}
+
+/** The text with what markdown reads as markup (`_`, `*`, brackets) escaped. */
+function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_[\]<>#!|~]/g, '\\$&')
+}
 
 function rememberResultRow(id: string): void {
   resultRows.add(id)

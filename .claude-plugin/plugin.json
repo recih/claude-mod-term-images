@@ -45,13 +45,19 @@
     "icons": {
       "type": "string",
       "title": "Link icons",
-      "description": "The icons beside a picture's expand and open links. unicode: ↕ and ↗, in most fonts; nerd-font: Material Design icons, for a Nerd Font; none: the words alone",
+      "description": "The expand and open icons under a picture, beside its file's name. unicode: ↕ and ↗, in most fonts; nerd-font: Material Design icons, for a Nerd Font; none: words, the file's name alone opening it",
       "default": "unicode",
       "options": [
         "unicode",
         "nerd-font",
         "none"
       ]
+    },
+    "assistantImages": {
+      "type": "boolean",
+      "title": "Images named in replies",
+      "description": "Draw the image files Claude's replies name (out/cat.png, a path in backticks), when they are on disk, under the reply",
+      "default": true
     }
   }
 }

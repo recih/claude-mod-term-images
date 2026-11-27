@@ -12,6 +12,7 @@ hooks/
   hooks.json         # names the hooks module
   register.tsx       # the hooks: commands, drawing, draft polling
   pixels.ts          # pure helpers: image sizes, box fitting, BMP to cells
+  mentions.ts        # pure helpers: image paths in a reply's text, resolved
 types/index.d.ts     # the mod's $.state contract
 tests/               # claude plugin test suite
 scripts/e2e.sh       # end-to-end check in a real session (hc)
@@ -45,13 +46,13 @@ scripts/e2e.sh                        # images made by scripts/test-images.sh
 scripts/e2e.sh test-images/generated/jpeg.jpg  # these files instead
 ```
 
-It needs herdr-core's `hc` (on `PATH`, or `HC=/path/to/hc`), `claude`, and ImageMagick for the images. `scripts/test-images.sh` makes one image for each case the mod draws differently (a PNG over 2 MiB, a small tall PNG, a tiny PNG, JPEG, WebP, GIF, transparent PNG, WebP and GIF, an animated GIF), each labelled with its format; `test-images/` is ignored by git. It starts `claude --plugin-dir .` in a background `hc` terminal with a debug log, has it `Read` the images, then fails if the screen shows `could not be drawn` or a picture still converting, or the log has a conversion error. It starts a real session, which uses your account. `hc` terminals draw no kitty graphics, so this covers conversion, layout and errors in block mode; kitty pictures still need a look in a real terminal.
+It needs herdr-core's `hc` (on `PATH`, or `HC=/path/to/hc`), `claude`, and ImageMagick for the images. `scripts/test-images.sh` makes one image for each case the mod draws differently (a PNG over 2 MiB, a small tall PNG, a tiny PNG, JPEG, WebP, GIF, transparent PNG, WebP and GIF, an animated GIF), each labelled with its format; `test-images/` is ignored by git. It starts `claude --plugin-dir .` in a background `hc` terminal with a debug log, has it `Read` the images and then name one in a reply, then fails if the reply's file was not found, the screen shows `could not be drawn` or a picture still converting, or the log has a conversion error. It starts a real session, which uses your account. `hc` terminals draw no kitty graphics, so this covers conversion, layout and errors in block mode; kitty pictures still need a look in a real terminal.
 
 `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`. Claude Code writes that folder (the API types for your build) the first time it loads the mod, for example with `--plugin-dir` above. It is ignored by git, so type-checking works only after one load.
 
 ## Style
 
-- Keep pure, testable logic in `hooks/pixels.ts`; keep engine calls in `hooks/register.tsx`.
+- Keep pure, testable logic in `hooks/pixels.ts` and `hooks/mentions.ts`; keep engine calls in `hooks/register.tsx`.
 - Declare every `$.state` value in `types/index.d.ts`.
 - Add a test for each behaviour you change.
 - Add a line to `CHANGELOG.md` under *Unreleased*.

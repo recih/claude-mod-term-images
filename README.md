@@ -6,6 +6,7 @@ A [Claude Code](https://claude.com/claude-code) mod that shows a session's image
 
 - **Pasted images, before you send them**: each `[Image #N]` in the prompt box gets a thumbnail tile above the prompt.
 - **Images in the transcript**: sent pastes under their prompt row, and image results from `Read` and MCP tools under their tool row (folded `Read` groups too).
+- **Image files named in Claude's replies**: a path such as `out/cat.png` in a reply's text, when the file is on disk, is drawn under the reply.
 
 ## How it draws
 
@@ -52,16 +53,20 @@ The `/term-images` command switches the mode for the current session:
 /term-images blocks
 ```
 
+### Image files named in replies
+
+A path in a reply ending in `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` (bare, in backticks for one with spaces, a markdown link's target or a `file://` URL) is looked for on disk, from the session's folder when it is relative, and the files found are drawn under the reply, at most six; the rest are counted. A file over 4 MiB is shrunk to 800 px first (with `sips` or ImageMagick), so expanded it is less sharp. A file a command writes a moment after the reply is looked for again a few times. Turn it off with the `assistantImages` setting.
+
 ### Expand and open
 
-Under each picture in the transcript are two links:
+Under each picture in the transcript is a caption, `cat.png ↗ ↕`:
 
-- **expand** draws it at the terminal's width, in place; **collapse** takes it back. A picture already drawn at its own size has no expand link, and in the ctrl+o transcript pictures are drawn large anyway.
-- **open** opens it in your system's image viewer: the file a `Read` read, or else a copy of the picture saved to the temp folder.
+- **cat.png ↗**, one link, opens it in your system's image viewer: its file (a `Read`'s, or one a reply named), or else a copy saved to the temp folder. A long name is cut in the middle to the picture's width; a picture with no file (a paste, an MCP result) has the ↗ alone.
+- **↕** draws it at the terminal's width, in place, and takes it back. A picture already drawn at its own size has none, and in the ctrl+o transcript pictures are drawn large anyway.
 
-A plain click works in Claude Code's fullscreen mode, which reports clicks. Outside it only a `Read`'s **open** link is shown, which a ctrl+click (cmd+click on macOS) lets the terminal open itself; use ctrl+o to see pictures large.
+A plain click works in Claude Code's fullscreen mode, which reports clicks. Outside it only a file's name and ↗ are shown, which a ctrl+click (cmd+click on macOS) lets the terminal open itself; use ctrl+o to see pictures large.
 
-The `icons` setting picks the links' icons: `unicode` (`expand ↕ · open ↗`, in most fonts), `nerd-font` (Material Design icons from a [Nerd Font](https://www.nerdfonts.com/)) or `none`.
+The `icons` setting picks the icons: `unicode` (`↕`, `↗`, in most fonts), `nerd-font` (Material Design icons from a [Nerd Font](https://www.nerdfonts.com/)) or `none` (words, the name alone opening it: `cat.png · expand`).
 
 ### Settings
 
@@ -73,6 +78,7 @@ Set these in the plugin's options (`/plugin` → term-images):
 | `maxRows`    | `16`    | The tallest an inline image is drawn, in terminal rows |
 | `maxColumns` | `64`    | The widest an inline image is drawn, in terminal columns |
 | `icons`      | `unicode` | Link icons: `unicode`, `nerd-font` or `none` |
+| `assistantImages` | `true` | Draw the image files Claude's replies name |
 
 ## Development
 

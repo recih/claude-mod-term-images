@@ -2,6 +2,7 @@ import type { On, SessionInfo } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { FoundElement, MockClock } from 'claude-code/testing'
 
+import { fileName, imageMentions, resolveMention, shortened, textWidth } from '../hooks/mentions'
 import { fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, tileBox, toBase64, toCells } from '../hooks/pixels'
 
 // A 1x1 PNG, and a 2x2 one.
@@ -271,7 +272,7 @@ describe('expand and open', () => {
     engine(on)
     const ui = await $.ui.mount(toolUse('toolu_u1'))
     expect(await ui.find({ type: 'Image', key: 'toolu_u1#0' })).toBeDefined()
-    expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain('[open ↗](file:///C:/pics/wide.png)')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[wide.png ↗](file:///C:/pics/wide.png) [↕](#term-images-expand-toolu_u1%230)')
     await ui.unmount()
   })
 
@@ -286,17 +287,17 @@ describe('expand and open', () => {
     await row.unmount()
   })
 
-  test('the expand link draws a picture at the terminal\'s width, and collapse takes it back', { options: { mode: 'image' } }, async ($, on) => {
+  test('the expand link draws a picture at the terminal\'s width, and collapse takes it back', { options: { mode: 'image', icons: 'none' } }, async ($, on) => {
     engine(on)
     const ui = await $.ui.mount(readResult('toolu_e1'))
     const columns = async () => (await ui.find({ type: 'Image', key: 'toolu_e1#0' }))?.props.columns as number
     const small = await columns()
-    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/^\[expand ↕\]/)
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/ · \[expand\]/)
 
     await ui.press({ key: 'caption:toolu_e1#0', link: { href: '#term-images-expand-toolu_e1%230' } })
     const large = await columns()
     expect(large).toBeGreaterThan(small)
-    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/^\[collapse ↕\]/)
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_e1#0' }))?.props.text).toMatch(/ · \[collapse\]/)
 
     await ui.press({ key: 'caption:toolu_e1#0', link: { href: '#term-images-expand-toolu_e1%230' } })
     expect(await columns()).toBe(small)
@@ -308,7 +309,7 @@ describe('expand and open', () => {
     const ui = await $.ui.mount(readResult('toolu_i1'))
     const glyph = (code: number) => String.fromCodePoint(code)
     expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe(
-      `[expand ${glyph(0xf0616)}](#term-images-expand-toolu_i1%230) · [open ${glyph(0xf03cc)}](#term-images-open-toolu_i1%230)`,
+      `[${glyph(0xf03cc)}](#term-images-open-toolu_i1%230) [${glyph(0xf0616)}](#term-images-expand-toolu_i1%230)`,
     )
     await ui.unmount()
   })
@@ -316,7 +317,14 @@ describe('expand and open', () => {
   test('icons none leaves the words alone', { options: { mode: 'image', icons: 'none' } }, async ($, on) => {
     engine(on)
     const ui = await $.ui.mount(readResult('toolu_i2'))
-    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[expand](#term-images-expand-toolu_i2%230) · [open](#term-images-open-toolu_i2%230)')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[open](#term-images-open-toolu_i2%230) · [expand](#term-images-expand-toolu_i2%230)')
+    await ui.unmount()
+  })
+
+  test('icons none: a file\'s name alone is its open link, with no "open" beside it', { options: { mode: 'image', icons: 'none' } }, async ($, on) => {
+    engine(on)
+    const ui = await $.ui.mount(toolUse('toolu_n1'))
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[wide.png](file:///C:/pics/wide.png) · [expand](#term-images-expand-toolu_n1%230)')
     await ui.unmount()
   })
 
@@ -324,7 +332,7 @@ describe('expand and open', () => {
     engine(on)
     const small = { type: 'image', file: { base64: toBase64(pngHead(60, 40)), type: 'image/png' } }
     const ui = await $.ui.mount({ ...readResult('toolu_s1'), props: { ...readResult('toolu_s1').props, output: small } })
-    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_s1#0' }))?.props.text).toBe('[open ↗](#term-images-open-toolu_s1%230)')
+    expect((await ui.find({ type: 'Markdown', key: 'caption:toolu_s1#0' }))?.props.text).toBe('[↗](#term-images-open-toolu_s1%230)')
     await ui.unmount()
   })
 
@@ -336,7 +344,7 @@ describe('expand and open', () => {
 
     const full = await $.ui.mount(readResult('toolu_e3', true))
     expect((await full.find({ type: 'Image' }))?.props.columns as number).toBeGreaterThan(small)
-    expect((await full.find({ type: 'Markdown' }))?.props.text).toBe('[open ↗](#term-images-open-toolu_e3%230)')
+    expect((await full.find({ type: 'Markdown' }))?.props.text).toBe('[↗](#term-images-open-toolu_e3%230)')
     await full.unmount()
   })
 
@@ -357,7 +365,7 @@ describe('expand and open', () => {
       viewport: VIEWPORT,
     })
     const href = 'file:///C:/pics/a%20cat.png'
-    expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain(`[open ↗](${href})`)
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain(`[a cat.png ↗](${href})`)
 
     await ui.press({ key: 'caption:toolu_e4#0', link: { href } })
     expect(runs).toEqual([['explorer.exe', 'C:\\pics\\a cat.png']])
@@ -373,7 +381,7 @@ describe('expand and open', () => {
     await bytesOnly.unmount()
 
     const fromFile = await $.ui.mount({ ...toolUse('toolu_m2'), viewport: mainScreen })
-    expect((await fromFile.find({ type: 'Markdown' }))?.props.text).toBe('[open ↗](file:///C:/pics/wide.png)')
+    expect((await fromFile.find({ type: 'Markdown' }))?.props.text).toBe('[wide.png ↗](file:///C:/pics/wide.png)')
     await fromFile.unmount()
   })
 
@@ -393,6 +401,151 @@ describe('expand and open', () => {
     expect(runs[0]?.argv.slice(-2)).toEqual(['term-images', copy])
     expect(runs[0]?.stdin).toBe(WIDE.file.base64)
     expect(runs[1]?.argv).toEqual(['open', copy])
+    await ui.unmount()
+  })
+})
+
+describe('image files named in replies', () => {
+  const posix = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
+  const WIDE = pngHead(800, 400)
+
+  /** The session runs in /work; these files are on disk. */
+  function disk(on: On, files: Record<string, Uint8Array>): void {
+    on('session.cwd', () => ({ value: '/work' }))
+    on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+    const fileAt = (path: string): Uint8Array | undefined => files[posix(path)]
+    on('fs.exists', ($, e) => ({ value: fileAt(e.path) !== undefined }))
+    on('fs.read', ($, e) => {
+      const bytes = fileAt(e.path)
+      return bytes === undefined ? { deny: 'ENOENT' } : { value: { base64: toBase64(bytes) } }
+    })
+  }
+
+  function reply(text: string, extra: { isSummary?: true } = {}) {
+    return {
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'AssistantMessage',
+      requestId: 'reply-1',
+      props: { text, isFirstOfReply: true, ...extra },
+      viewport: VIEWPORT,
+    } as const
+  }
+
+  test('paths are found bare, in code spans and links, once each, and URLs are not', async () => {
+    const text = [
+      '对比图（绿色只有 UE、白色两边都有）：',
+      '- .scratch/warudo/out/_fp_kuroneko.png',
+      '- `.scratch/warudo/out/_pec_fringe_geom.png`（刘海几何的 50/50 混合）',
+      'See `shots/a cat.JPG`, [this](docs/b.webp) and C:\\pics\\c.gif.',
+      'Again .scratch/warudo/out/_fp_kuroneko.png; not https://example.com/d.png, notes.txt or e.pngx.',
+      'file:///C:/My%20Pics/f.png',
+    ].join('\n')
+    expect(imageMentions(text)).toEqual([
+      { path: '.scratch/warudo/out/_fp_kuroneko.png', format: 'png' },
+      { path: '.scratch/warudo/out/_pec_fringe_geom.png', format: 'png' },
+      { path: 'shots/a cat.JPG', format: 'jpg' },
+      { path: 'docs/b.webp', format: 'webp' },
+      { path: 'C:\\pics\\c.gif', format: 'gif' },
+      { path: 'C:/My Pics/f.png', format: 'png' },
+    ])
+  })
+
+  test('a path is resolved from the session\'s folder, the home folder or a Git Bash drive', async () => {
+    const unix = { cwd: '/work/', home: '/home/me', isWindows: false }
+    expect(resolveMention('out/a.png', unix)).toBe('/work/out/a.png')
+    expect(resolveMention('./a.png', unix)).toBe('/work/a.png')
+    expect(resolveMention('~/a.png', unix)).toBe('/home/me/a.png')
+    expect(resolveMention('/c/a.png', unix)).toBe('/c/a.png')
+    const windows = { cwd: 'C:\\work', home: 'C:\\Users\\me', isWindows: true }
+    expect(resolveMention('/c/pics/a.png', windows)).toBe('C:/pics/a.png')
+    expect(resolveMention('D:\\a.png', windows)).toBe('D:\\a.png')
+    expect(resolveMention('out\\a.png', windows)).toBe('C:\\work/out\\a.png')
+  })
+
+  test('a long name is cut in the middle to the picture\'s width, keeping its extension', async () => {
+    expect(fileName('C:\\pics\\a.png')).toBe('a.png')
+    expect(fileName('/work/out/')).toBe('out')
+    expect(shortened('cat.png', 16)).toBe('cat.png')
+    expect(shortened('_pec_fringe_geom.png', 16)).toBe('_pec_fri…eom.png')
+    expect(textWidth(shortened('_pec_fringe_geom.png', 16))).toBe(16)
+    // Wide characters take two columns each.
+    expect(textWidth('刘海.png')).toBe(8)
+    expect(textWidth(shortened('刘海几何的混合对比图.png', 12))).toBeLessThanOrEqual(12)
+    expect(shortened('averyveryverylongname', 8)).toBe('avery…me')
+  })
+
+  test('a caption names the file, its markdown escaped, cut to the picture\'s width', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    // 160 x 100: 16 columns, drawn at its own size, so no expand icon.
+    disk(on, { '/work/_fp_kuroneko_comparison.png': pngHead(160, 100) })
+    const ui = await $.ui.mount(reply('`_fp_kuroneko_comparison.png`'))
+    await settle(clock)
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[\\_fp\\_ku…on.png ↗](file:///work/_fp_kuroneko_comparison.png)')
+    await ui.unmount()
+  })
+
+  test('a file the reply names is drawn under it, with an open link to the file', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    disk(on, { '/work/out/cat.png': WIDE })
+    const ui = await $.ui.mount(reply('Done: `out/cat.png`, and out/missing.png is not written yet.'))
+    await settle(clock)
+    expect(await ui.find({ type: 'Image', key: 'reply-1@/work/out/cat.png' })).toBeDefined()
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(1)
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[cat.png ↗](file:///work/out/cat.png) [↕](#term-images-expand-reply-1%40%2Fwork%2Fout%2Fcat.png)')
+    await ui.unmount()
+  })
+
+  test('a file over what $.fs.read takes is shrunk from the file in the shell', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    on('session.cwd', () => ({ value: '/work' }))
+    on('fs.exists', ($, e) => ({ value: posix(e.path) === '/work/big.png' }))
+    on('fs.read', () => ({ deny: 'over 4 MiB' }))
+    on('env.get', () => ({ value: undefined }))
+    const runs: string[][] = []
+    on('process.run', ($, e) => {
+      runs.push([...e.argv])
+      return { value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+    const ui = await $.ui.mount(reply('see big.png'))
+    await settle(clock)
+    expect(await ui.find({ type: 'Image', key: 'reply-1@/work/big.png' })).toBeDefined()
+    expect(runs.map(argv => argv.slice(-2))).toEqual([['/work/big.png', '800']])
+    await ui.unmount()
+  })
+
+  test('past six files, the rest are counted', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const names = Array.from({ length: 8 }, (_, i) => `p${i}.png`)
+    disk(on, Object.fromEntries(names.map(name => [`/work/${name}`, WIDE])))
+    const ui = await $.ui.mount(reply(names.join(' ')))
+    await settle(clock)
+    expect(await ui.findAll({ type: 'Image' })).toHaveLength(6)
+    expect(await ui.find({ type: 'Text', text: '+2 more' })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('assistantImages false draws none', { options: { mode: 'image', assistantImages: false } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    disk(on, { '/work/cat.png': WIDE })
+    const ui = await $.ui.mount(reply('cat.png'))
+    await settle(clock)
+    expect(await ui.find({ type: 'Image' })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('a summary of the text draws none: the text it stands for does', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    disk(on, { '/work/cat.png': WIDE })
+    const ui = await $.ui.mount(reply('cat.png', { isSummary: true }))
+    await settle(clock)
+    expect(await ui.find({ type: 'Image' })).toBeUndefined()
     await ui.unmount()
   })
 })
