@@ -75,7 +75,7 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 | 选项         | 默认值 | 说明                               |
 | ------------ | ------ | ---------------------------------- |
 | `mode`       | `auto` | `auto`、`image`、`blocks` 或 `off` |
-| `maxRows`    | `16`   | 图片最大高度（终端行数）           |
+| `maxRows`    | `8`    | 图片最大高度（终端行数）           |
 | `maxColumns` | `64`   | 图片最大宽度（终端列数）           |
 | `icons`      | `unicode` | 链接图标：`unicode`、`nerd-font` 或 `none` |
 | `assistantImages` | `true` | 显示 Claude 回复中提到的图片文件 |

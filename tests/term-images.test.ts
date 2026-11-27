@@ -244,8 +244,9 @@ describe('drawing', () => {
 })
 
 describe('expand and open', () => {
-  // An 800 x 400 PNG, as far as its header says: drawn as it is, no conversion.
-  const WIDE = { type: 'image', file: { base64: toBase64(pngHead(800, 400)), type: 'image/png' } }
+  // A 600 x 300 PNG, as far as its header says: within what an 8-row box
+  // needs, so drawn as it is, no conversion.
+  const WIDE = { type: 'image', file: { base64: toBase64(pngHead(600, 300)), type: 'image/png' } }
   const OK = { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
 
   function readResult(id: string, isExpanded = false) {
@@ -407,7 +408,7 @@ describe('expand and open', () => {
 
 describe('image files named in replies', () => {
   const posix = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
-  const WIDE = pngHead(800, 400)
+  const WIDE = pngHead(600, 300)
 
   /** The session runs in /work; these files are on disk. */
   function disk(on: On, files: Record<string, Uint8Array>): void {
@@ -478,11 +479,12 @@ describe('image files named in replies', () => {
   test('a caption names the file, its markdown escaped, cut to the picture\'s width', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
     const clock = mock.clock(on)
-    // 160 x 100: 16 columns, drawn at its own size, so no expand icon.
+    // 160 x 100: 16 columns, drawn at its own size, so no expand icon. The
+    // icon leaves the name 13 columns; it takes 16, the least a name has.
     disk(on, { '/work/_fp_kuroneko_comparison.png': pngHead(160, 100) })
     const ui = await $.ui.mount(reply('`_fp_kuroneko_comparison.png`'))
     await settle(clock)
-    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[\\_fp\\_ku…on.png ↗](file:///work/_fp_kuroneko_comparison.png)')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[\\_fp\\_kuro…son.png ↗](file:///work/_fp_kuroneko_comparison.png)')
     await ui.unmount()
   })
 

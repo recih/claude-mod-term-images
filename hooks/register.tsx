@@ -38,6 +38,11 @@ const MADE_ENTRIES = CACHE_ENTRIES * 4
 /** How many of the image files a reply names are drawn under it; the rest are counted. */
 const MAX_MENTIONED = 6
 /**
+ * The columns a caption's file name may take however narrow its picture:
+ * a caption past a narrow picture's width beats a name too cut to read.
+ */
+const MIN_NAME_COLUMNS = 16
+/**
  * The longest side a named file over 4 MiB (more than `$.fs.read` takes) is
  * shrunk to: 800 x 800 at 8 bits with alpha is 2.4 MiB raw, so even noise
  * stays under what a process answers (4 MiB of base64), and near what an
@@ -102,7 +107,7 @@ for f in "$c"/projects/*/"$2".jsonl; do
 done
 exit 1`
 
-let config: Config = { mode: 'auto', maxRows: 16, maxColumns: 64, icons: 'unicode', assistantImages: true }
+let config: Config = { mode: 'auto', maxRows: 8, maxColumns: 64, icons: 'unicode', assistantImages: true }
 let detected: Promise<'image' | 'blocks'> | undefined
 let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
@@ -135,7 +140,7 @@ let sentSession: string | undefined
 export const register: Register = (on, options) => {
   config = {
     mode: MODES.find(one => one === options.mode) ?? 'auto',
-    maxRows: positive(options.maxRows, 16),
+    maxRows: positive(options.maxRows, 8),
     maxColumns: positive(options.maxColumns, 64),
     icons: ICON_SETS.find(one => one === options.icons) ?? 'unicode',
     assistantImages: options.assistantImages !== false && options.assistantImages !== 'false',
@@ -537,7 +542,7 @@ function captionText(
   const labelWidth = (label: string): number => (config.icons === 'none' ? textWidth(label) : 2)
   const expandWidth = how.canExpand ? separator.length + labelWidth(expand) : 0
   const name =
-    one.path === undefined ? undefined : shortened(fileName(one.path), Math.max(8, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
+    one.path === undefined ? undefined : shortened(fileName(one.path), Math.max(MIN_NAME_COLUMNS, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
   // Words need no "open" beside a name: the name is the link. An icon marks it as one.
   const open = name === undefined ? labels.open : config.icons === 'none' ? escapeMarkdown(name) : `${escapeMarkdown(name)} ${labels.open}`
 

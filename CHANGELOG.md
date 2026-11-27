@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `maxRows` defaults to 8 rows, not 16: pictures in the transcript take half the height. A caption's file name keeps at least 16 columns, past a narrow picture's width.
+
 - Several images under one transcript row (a folded `Read` group, a prompt with more than one paste) sit side by side and wrap at the terminal's width, instead of one per line.
 - "could not be drawn" says why (the shell and its error), so a failure can be told apart without `claude --debug`.
 

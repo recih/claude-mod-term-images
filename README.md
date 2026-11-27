@@ -75,7 +75,7 @@ Set these in the plugin's options (`/plugin` → term-images):
 | Option       | Default | Meaning                                    |
 | ------------ | ------- | ------------------------------------------ |
 | `mode`       | `auto`  | `auto`, `image`, `blocks` or `off`         |
-| `maxRows`    | `16`    | The tallest an inline image is drawn, in terminal rows |
+| `maxRows`    | `8`     | The tallest an inline image is drawn, in terminal rows |
 | `maxColumns` | `64`    | The widest an inline image is drawn, in terminal columns |
 | `icons`      | `unicode` | Link icons: `unicode`, `nerd-font` or `none` |
 | `assistantImages` | `true` | Draw the image files Claude's replies name |

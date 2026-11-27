@@ -34,7 +34,7 @@
       "type": "number",
       "title": "Max image height (rows)",
       "description": "The tallest an inline image is drawn, in terminal rows",
-      "default": 16
+      "default": 8
     },
     "maxColumns": {
       "type": "number",
