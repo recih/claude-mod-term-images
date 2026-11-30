@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>term-images demo</title>
+<!--
+  The promo animation for term-images: a mobile checkout bug fixed in Claude
+  Code. Every frame is a pure function of the time t (renderAt), so it plays
+  live here and promo/capture.cjs grabs it frame by frame.
+  ?lang=zh for Chinese, ?capture=1 to stop the live clock, ?t=12 to hold a moment.
+  The terminal is set in Maple Mono NF CN, a Nerd Font, for the caption icons.
+-->
+<style>
+  :root {
+    --mono: "Maple Mono NF CN", "Maple Mono NF", "Symbols Nerd Font Mono", "Cascadia Mono", Consolas, monospace;
+    --sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    --orange: #d97757;
+    --dim: #8a8580;
+    --text: #e8e4de;
+    --line: 26px;
+  }
+  html, body { margin: 0; height: 100%; background: #0b0b0c; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  #stage {
+    position: relative; width: 1280px; height: 720px; overflow: hidden;
+    background: radial-gradient(1100px 600px at 75% 110%, #3a1f12 0%, #161211 45%, #0d0d0f 100%);
+    font-family: var(--sans); transform-origin: center;
+  }
+  .glow { position: absolute; width: 520px; height: 520px; border-radius: 50%; left: -160px; top: -220px; background: radial-gradient(circle, #d9775733, transparent 70%); }
+  #term {
+    position: absolute; left: 90px; top: 30px; width: 1100px; height: 606px;
+    background: #1a1918; border: 1px solid #34302c; border-radius: 12px;
+    box-shadow: 0 30px 80px #000a, 0 0 0 1px #0006; overflow: hidden; display: flex; flex-direction: column;
+  }
+  .titlebar { height: 34px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: #222120; border-bottom: 1px solid #2e2b28; position: relative; }
+  .titlebar i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; color: #8d8680; font: 13px var(--mono); }
+  .body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 24px 8px; font: 16px/var(--line) var(--mono); color: var(--text); }
+  #transcript { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+  .row { overflow: hidden; flex: none; }
+  .row > .inner { padding-bottom: 10px; }
+  .welcome { color: var(--dim); }
+  .welcome b { color: var(--orange); font-weight: normal; }
+  .user { background: #2a2826; color: #d6d1ca; padding: 0 8px; display: inline-block; border-radius: 2px; }
+  .tag { color: #b9a8ff; }
+  .bullet { display: flex; gap: 10px; }
+  .bullet > .dot { flex: none; width: 10px; }
+  .dot.white { color: #e8e4de; }
+  .dot.green { color: #6fcf7c; }
+  .tool b { font-weight: 700; }
+  .result { color: var(--dim); padding-left: 20px; white-space: pre; }
+  .diff { padding-left: 20px; }
+  .diff div { padding-right: 8px; width: fit-content; min-width: 420px; white-space: pre; }
+  .diff .n { color: #6f6a64; }
+  .diff .del { background: #4a2326; color: #f0c4c4; }
+  .diff .add { background: #1f3b26; color: #c4ecd0; }
+  code { color: #8fc7ff; font-family: inherit; }
+  .pics { display: flex; flex-wrap: wrap; gap: 10px 14px; margin: 6px 0 0 20px; align-items: flex-start; }
+  figure { margin: 0; display: flex; flex-direction: column; }
+  figure img { display: block; height: calc(var(--line) * 8); border-radius: 2px; }
+  figcaption { color: var(--dim); white-space: nowrap; }
+  figcaption .ico { color: #b8b2aa; }
+  #bottom { flex: none; }
+  #spinner { color: var(--orange); height: var(--line); margin-bottom: 4px; white-space: nowrap; }
+  #spinner .word { color: #e0a080; }
+  #spinner .meta { color: var(--dim); }
+  #tiles { height: 0; overflow: hidden; position: relative; flex: none; }
+  .tile { position: absolute; left: 0; bottom: 6px; border: 1px solid #6d6660; border-radius: 8px; padding: 4px 6px 0; display: flex; flex-direction: column; align-items: center; background: #1a1918; }
+  .tile img { height: 130px; display: block; }
+  .tile span { color: var(--dim); font-size: 13px; line-height: 20px; }
+  #prompt { border-top: 1px solid #5c5650; border-bottom: 1px solid #5c5650; padding: 5px 4px; white-space: pre; background: #1a1918; }
+  #cursor { background: #e8e4de; }
+  #hint { color: #6f6a64; font-size: 13px; padding: 3px 4px 0; }
+  #caption { position: absolute; left: 0; right: 0; bottom: 26px; text-align: center; pointer-events: none; }
+  #caption span {
+    display: inline-block; padding: 9px 22px; border-radius: 999px; color: #fff4ec;
+    background: #d9775722; border: 1px solid #d9775766; font-size: 22px; font-weight: 600; backdrop-filter: blur(6px);
+  }
+  #pointer { position: absolute; left: 0; top: 0; width: 26px; height: 26px; pointer-events: none; }
+  #ripple { position: absolute; width: 40px; height: 40px; border-radius: 50%; border: 2px solid #ffd7c4; pointer-events: none; opacity: 0; }
+  #viewer {
+    position: absolute; left: 700px; top: 70px; width: 420px; height: 520px; opacity: 0;
+    background: #202020; border-radius: 10px; box-shadow: 0 30px 80px #000c, 0 0 0 1px #ffffff14; overflow: hidden; display: flex; flex-direction: column;
+  }
+  #viewer .vbar { height: 38px; flex: none; display: flex; align-items: center; padding: 0 14px; color: #e6e6e6; font: 13px var(--sans); gap: 10px; }
+  #viewer .vbar .app { width: 16px; height: 16px; border-radius: 4px; background: linear-gradient(135deg, #4cc2ff, #0067c0); }
+  #viewer .vbar .ctl { margin-left: auto; color: #bbb; letter-spacing: 18px; font-size: 14px; }
+  #viewer .vimg { flex: 1; min-height: 0; display: grid; place-items: center; background: #1b1b1b; }
+  #viewer .vimg img { max-width: 380px; max-height: 458px; border-radius: 4px; }
+  #endcard {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; opacity: 0; background: radial-gradient(900px 500px at 50% 45%, #1d1714ee, #0b0b0cf5); color: var(--text); text-align: center;
+  }
+  #endcard > img { width: 124px; height: 124px; border-radius: 26px; box-shadow: 0 20px 60px #d9775733; }
+  #endcard .label { font-size: 15px; color: var(--dim); margin-top: 6px; }
+  #endcard .terms { display: flex; gap: 34px; }
+  #endcard .terms div { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 14px; color: #cfc8c0; }
+  #endcard .terms img { width: 58px; height: 58px; display: block; border-radius: 13px; filter: drop-shadow(0 6px 14px #0008); }
+  #endcard h1 { margin: 6px 0 0; font: 700 54px var(--sans); letter-spacing: -0.5px; }
+  #endcard h1 small { display: block; font: 500 16px var(--mono); color: var(--orange); letter-spacing: 2px; margin-bottom: 4px; }
+  #endcard p { margin: 0; font-size: 24px; color: #d6cfc7; }
+  #endcard .sub { font-size: 16px; color: var(--dim); }
+  #endcard pre { margin: 12px 0 0; padding: 12px 20px; border-radius: 10px; background: #1f1d1b; border: 1px solid #3a3530; font: 16px var(--mono); color: #e8e4de; }
+  #endcard pre b { color: var(--orange); font-weight: normal; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="glow"></div>
+  <div id="term">
+    <div class="titlebar">
+      <i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>
+      <span class="title">claude — ~/lumen-shop</span>
+    </div>
+    <div class="body">
+      <div id="transcript">
+        <div class="row" id="rowWelcome"><div class="inner welcome"><b>✻</b> Welcome to Claude Code!<br>&nbsp;&nbsp;/help for help · cwd: ~/lumen-shop</div></div>
+        <div class="row" id="rowUser"><div class="inner">
+          <div class="user">&gt; <span class="tag">[Image #1]</span> <span data-t="ask"></span></div>
+          <div class="pics"><figure><img src="" data-src="screenshot.png"><figcaption>Image #1 <span class="ico">&#xF03CC; &#xF0616;</span></figcaption></figure></div>
+        </div></div>
+        <div class="row" id="rowRead"><div class="inner">
+          <div class="bullet tool"><span class="dot green">●</span><span><b>Read</b>(design/checkout.png)</span></div>
+          <div class="result">⎿  Read image (186KB)</div>
+          <div class="pics"><figure><img src="" data-src="design.png"><figcaption>checkout.png <span class="ico">&#xF03CC; &#xF0616;</span></figcaption></figure></div>
+        </div></div>
+        <div class="row" id="rowEdit"><div class="inner">
+          <div class="bullet tool"><span class="dot green">●</span><span><b>Update</b>(src/checkout.css)</span></div>
+          <div class="result">⎿  Updated src/checkout.css with 2 additions and 1 removal</div>
+          <div class="diff">
+            <div><span class="n">  12  </span>  .pay-bar {</div>
+            <div class="del"><span class="n">  13 -</span>    width: 420px;</div>
+            <div class="add"><span class="n">  13 +</span>    width: 100%;</div>
+            <div class="add"><span class="n">  14 +</span>    box-sizing: border-box;</div>
+          </div>
+        </div></div>
+        <div class="row" id="rowShot"><div class="inner">
+          <div class="bullet tool"><span class="dot green">●</span><span><b>Bash</b>(npm run shot -- --widths 375,768)</span></div>
+          <div class="result">⎿  Saved out/after-375.png, out/after-768.png</div>
+        </div></div>
+        <div class="row" id="rowReply"><div class="inner">
+          <div class="bullet"><span class="dot white">●</span><span id="replyText"></span></div>
+          <div class="pics" id="replyPics">
+            <figure><img id="img375" src="" data-src="after-375.png"><figcaption><span id="name375">after-375.png</span> <span class="ico">&#xF03CC; <span id="expandIcon">&#xF0616;</span></span></figcaption></figure>
+            <figure><img src="" data-src="after-768.png"><figcaption>after-768.png <span class="ico">&#xF03CC; &#xF0616;</span></figcaption></figure>
+          </div>
+        </div></div>
+      </div>
+      <div id="bottom">
+        <div id="spinner"></div>
+        <div id="tiles"><div class="tile" id="tile1"><img src="" data-src="screenshot.png"><span>#1</span></div></div>
+        <div id="prompt"></div>
+        <div id="hint">? for shortcuts</div>
+      </div>
+    </div>
+  </div>
+  <div id="viewer">
+    <div class="vbar"><span class="app"></span><span>after-375.png</span><span class="ctl">–▢✕</span></div>
+    <div class="vimg"><img src="" data-src="after-375.png"></div>
+  </div>
+  <div id="caption"><span id="capText"></span></div>
+  <div id="ripple"></div>
+  <svg id="pointer" viewBox="0 0 26 26"><path d="M3 2 L3 21 L8 16.5 L11.5 24 L15 22.5 L11.6 15.2 L18 15 Z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg>
+  <div id="endcard">
+    <img src="assets/logo.png">
+    <h1><small>A CLAUDE CODE MOD</small>term-images</h1>
+    <p data-t="tagline"></p>
+    <div class="label" data-t="terms"></div>
+    <div class="terms">
+      <div><img src="https://raw.githubusercontent.com/ghostty-org/ghostty/4344d66ff2b8c9d865bc648d5ae4f96abed3757a/images/icons/icon_128@2x.png">Ghostty</div>
+      <div><img src="https://raw.githubusercontent.com/kovidgoyal/kitty/3ad61c0e53da81d798fc910e3c74b885cf190ac2/logo/kitty.svg">kitty</div>
+      <div><img src="https://raw.githubusercontent.com/herdrdev/herdr/e8d7d9705a7a2c89cef4dd42079379f05685af87/assets/logo.png">herdr desktop</div>
+      <div><img src="https://raw.githubusercontent.com/gnachman/iTerm2/d47d14052426f7a54fb5c159519f18a9ab1cf8b9/images/AppIcon.png">iTerm2</div>
+    </div>
+    <pre><b>/plugin install</b> term-images --marketplace recih/claude-mod-term-images</pre>
+  </div>
+</div>
+<script>
+const params = new URLSearchParams(location.search)
+const lang = params.get('lang') === 'zh' ? 'zh' : 'en'
+const TEXT = {
+  en: {
+    ask: 'the Pay button gets cut off on my phone, can you fix it?',
+    reply: 'Fixed: `.pay-bar` had a fixed `width: 420px`, wider than a 375 px phone, so it now fills the screen. Checked at both widths: `out/after-375.png` `out/after-768.png`',
+    thinking: ['Pondering', 'Tinkering'],
+    caps: [
+      'Paste a screenshot — see it before you send',
+      'It stays in the conversation',
+      'Images Claude reads show up inline',
+      'So do the image files it mentions, side by side',
+      'Expand one in place',
+      '…or open it in your image viewer',
+    ],
+    tagline: 'Images, right in your Claude Code terminal',
+    terms: 'Real pictures in',
+  },
+  zh: {
+    ask: '手机上的支付按钮被截掉了一半，帮我修一下',
+    reply: '修好了：`.pay-bar` 写死了 `width: 420px`，比 375 px 的手机屏幕还宽，现在改成撑满屏幕。两种宽度下都截图确认过：`out/after-375.png` `out/after-768.png`',
+    thinking: ['Pondering', 'Tinkering'],
+    caps: [
+      '粘贴截图，发送前就能看到',
+      '发出去的图，留在对话里',
+      'Claude 读取的图片，直接显示',
+      'Claude 回复里提到的图片文件，并排显示',
+      '原地展开大图',
+      '或者用系统看图软件打开',
+    ],
+    tagline: '在 Claude Code 终端里直接看图',
+    terms: '以下终端支持原图显示',
+  },
+}[lang]
+document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
+for (const el of document.querySelectorAll('[data-t]')) el.textContent = TEXT[el.dataset.t]
+for (const img of document.querySelectorAll('img[data-src]')) img.src = `assets/${lang}/${img.dataset.src}`
+
+const DURATION = 25
+const $ = id => document.getElementById(id)
+const stage = $('stage')
+const LINE = 26
+const ICON = { expand: String.fromCodePoint(0xf0616), collapse: String.fromCodePoint(0xf0615) }
+
+const clamp = x => Math.max(0, Math.min(1, x))
+const ease = x => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2)
+const prog = (t, start, dur) => clamp((t - start) / dur)
+const eased = (t, start, dur) => ease(prog(t, start, dur))
+// Up over [a, a + f], held, down over [b - f, b].
+const window_ = (t, a, b, f = 0.35) => Math.min(eased(t, a, f), 1 - eased(t, b - f, f))
+const html = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+
+// Measured shown, so a row hidden last frame still has its height; it grows
+// from nothing, pushing the rest up, as a transcript does.
+function showRow(el, k) {
+  el.style.display = 'block'
+  el.style.height = 'auto'
+  const h = el.scrollHeight
+  el.style.height = `${h * k}px`
+  el.style.opacity = k
+  if (k <= 0) el.style.display = 'none'
+}
+
+// Markdown's code spans as the text streams: each backtick opens or closes one.
+function streamed(text) {
+  let out = '', isCode = false
+  for (const part of text.split('`')) {
+    out += isCode ? `<code>${html(part)}</code>` : html(part)
+    isCode = !isCode
+  }
+  return out
+}
+
+const SPIN = ['✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳']
+
+// Times (seconds).
+const T = {
+  paste: 0.8, typeFrom: 1.5, typeTo: 3.4, send: 3.9,
+  think1: [4.4, 5.6], read: 5.6, edit: 7.8, shot: 9.6, think2: [10.2, 11.2],
+  reply: 11.2, replyEnd: 13.6, pics: 13.8,
+  expandMove: 15.4, expandClick: 16.2, openMove: 17.9, openClick: 18.7, viewer: [18.85, 20.8], end: 20.8,
+}
+
+function renderAt(t) {
+  t = ((t % DURATION) + DURATION) % DURATION
+
+  // The reply streams in, then its pictures appear.
+  const n = Math.floor(prog(t, T.reply + 0.15, T.replyEnd - T.reply - 0.15) * TEXT.reply.length)
+  $('replyText').innerHTML = streamed(TEXT.reply.slice(0, n))
+  const pics = eased(t, T.pics, 0.4)
+  $('replyPics').style.display = pics > 0 ? 'flex' : 'none'
+  $('replyPics').style.opacity = pics
+  // Expand: from 8 rows to most of the transcript's height.
+  const grow = eased(t, T.expandClick + 0.1, 0.5)
+  $('img375').style.height = `${LINE * (8 + 6 * grow)}px`
+  $('expandIcon').textContent = t >= T.expandClick ? ICON.collapse : ICON.expand
+
+  // Spinner.
+  const thinking = window_(t, ...T.think1, 0.15) || window_(t, ...T.think2, 0.15)
+  const which = t < T.reply - 1.2 ? 0 : 1
+  const secs = Math.floor(t - (which === 0 ? T.think1[0] : T.think2[0])) + 1
+  $('spinner').innerHTML = thinking > 0
+    ? `${SPIN[Math.floor(t * 8) % SPIN.length]} <span class="word">${TEXT.thinking[which]}…</span> <span class="meta">(${secs}s · esc to interrupt)</span>`
+    : ''
+  $('spinner').style.opacity = thinking
+
+  // Prompt: the paste, then the question typed, then sent.
+  const sent = t >= T.send
+  let prompt = ''
+  if (!sent) {
+    if (t >= T.paste) prompt += '<span class="tag">[Image #1]</span> '
+    prompt += html(TEXT.ask.slice(0, Math.floor(prog(t, T.typeFrom, T.typeTo - T.typeFrom) * TEXT.ask.length)))
+  }
+  const blink = Math.floor(t * 2) % 2 === 0 || (t > T.paste - 0.2 && t < T.send)
+  $('prompt').innerHTML = `&gt; ${prompt}<span id="cursor">${blink ? ' ' : ''}</span>`
+  if (!blink) $('cursor').style.background = 'transparent'
+
+  // The tile above the prompt while the paste waits to be sent; its band takes room.
+  const tileK = sent ? 1 - eased(t, T.send, 0.3) : eased(t, T.paste, 0.3)
+  $('tile1').style.opacity = tileK
+  $('tile1').style.transform = `translateY(${(1 - tileK) * 10}px) scale(${0.92 + 0.08 * tileK})`
+  $('tiles').style.height = `${tileK * ($('tile1').offsetHeight + 12)}px`
+
+  // Transcript rows.
+  showRow($('rowWelcome'), 1)
+  showRow($('rowUser'), eased(t, T.send, 0.45))
+  showRow($('rowRead'), eased(t, T.read, 0.45))
+  showRow($('rowEdit'), eased(t, T.edit, 0.4))
+  showRow($('rowShot'), eased(t, T.shot, 0.3))
+  showRow($('rowReply'), eased(t, T.reply, 0.3))
+
+  // Captions.
+  const caps = [[0.5, T.send], [T.send, T.read], [T.read, T.reply], [T.reply, T.expandMove], [T.expandMove, T.openMove], [T.openMove, T.end]]
+  let cap = -1, capK = 0
+  caps.forEach(([a, b], i) => {
+    const k = window_(t, a, b, 0.3)
+    if (k > capK) { cap = i; capK = k }
+  })
+  $('capText').textContent = cap >= 0 ? TEXT.caps[cap] : ''
+  $('caption').style.opacity = capK
+  $('caption').style.transform = `translateY(${(1 - capK) * 8}px)`
+
+  // Pointer: from the corner to the expand icon, click; to the file's name, click; away.
+  const s = stage.getBoundingClientRect()
+  const scale = s.width / 1280
+  const at = el => {
+    const r = el.getBoundingClientRect()
+    return { x: (r.left - s.left + r.width / 2) / scale, y: (r.top - s.top + r.height / 2) / scale }
+  }
+  const rest = { x: 1150, y: 700 }
+  const ex = at($('expandIcon')), op = at($('name375'))
+  const p1 = eased(t, T.expandMove, 0.7), p2 = eased(t, T.openMove, 0.7), p3 = eased(t, T.viewer[1] - 0.6, 0.6)
+  let px = rest.x + (ex.x - rest.x) * p1, py = rest.y + (ex.y - rest.y) * p1
+  // The picture grows under the pointer: it stays on the icon.
+  if (t >= T.expandClick) { px = ex.x; py = ex.y }
+  px += (op.x - px) * p2; py += (op.y - py) * p2
+  px += (rest.x - px) * p3; py += (rest.y - py) * p3
+  $('pointer').style.transform = `translate(${px - 3}px, ${py - 2}px)`
+  $('pointer').style.opacity = window_(t, T.expandMove - 0.3, T.viewer[1] + 0.1, 0.3)
+  const click = c => { const k = prog(t, c, 0.45); return k > 0 && k < 1 ? k : 0 }
+  const rk = click(T.expandClick) || click(T.openClick)
+  const rc = t < T.openClick ? ex : op
+  $('ripple').style.opacity = rk ? 1 - rk : 0
+  $('ripple').style.transform = `translate(${rc.x - 20}px, ${rc.y - 20}px) scale(${0.3 + rk})`
+
+  // The image viewer opens over the terminal.
+  const v = window_(t, ...T.viewer, 0.3)
+  $('viewer').style.opacity = v
+  $('viewer').style.transform = `translateY(${(1 - v) * 16}px) scale(${0.94 + 0.06 * v})`
+
+  // End card.
+  const e = eased(t, T.end, 0.6) * (1 - eased(t, DURATION - 0.4, 0.4))
+  $('endcard').style.opacity = e
+  // The terminals' logos come in one after another.
+  document.querySelectorAll('#endcard .terms div').forEach((el, i) => {
+    const k = eased(t, T.end + 0.5 + i * 0.15, 0.4)
+    el.style.opacity = k
+    el.style.transform = `translateY(${(1 - k) * 10}px)`
+  })
+  $('term').style.filter = e > 0 ? `blur(${e * 6}px)` : ''
+}
+
+window.DURATION = DURATION
+window.renderAt = renderAt
+
+function fit() {
+  if (params.has('capture')) return
+  stage.style.transform = `scale(${Math.min(innerWidth / 1280, innerHeight / 720, 1.5)})`
+}
+addEventListener('resize', fit)
+fit()
+
+window.ready = Promise.all([...document.images].map(img => img.decode().catch(() => {}))).then(() => document.fonts.ready)
+if (!params.has('capture')) {
+  window.ready.then(() => {
+    if (params.has('t')) return renderAt(Number(params.get('t')))
+    const start = performance.now()
+    const loop = now => { renderAt((now - start) / 1000); requestAnimationFrame(loop) }
+    requestAnimationFrame(loop)
+  })
+}
+</script>
+</body>
+</html>

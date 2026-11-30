@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Design</title>
+<!-- The design mock the promo's Claude reads: the fixed page in a design tool's frame, annotated. -->
+<style>
+  html, body { margin: 0; background: #e9e7e4; font: 13px "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; color: #5b5650; }
+  .canvas { position: relative; width: 560px; height: 820px; }
+  .label { position: absolute; left: 92px; top: 26px; font-weight: 600; }
+  .frame { position: absolute; left: 92px; top: 48px; width: 375px; height: 720px; border: 0; box-shadow: 0 8px 30px #0002; background: #faf6f1; }
+  .note { position: absolute; color: #e0337a; font-weight: 600; white-space: nowrap; }
+  .measure { position: absolute; height: 0; border-top: 1.5px solid #e0337a; }
+  .measure::before, .measure::after { content: ""; position: absolute; top: -6px; height: 11px; border-left: 1.5px solid #e0337a; }
+  .measure::before { left: 0; } .measure::after { right: 0; }
+  .box { position: absolute; border: 1.5px dashed #e0337a; border-radius: 4px; }
+  .line { position: absolute; border-top: 1.5px solid #e0337a; }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="label" id="label"></div>
+  <iframe class="frame" id="frame"></iframe>
+  <div class="box" style="left: 90px; top: 674px; width: 377px; height: 94px"></div>
+  <div class="measure" style="left: 92px; top: 790px; width: 375px"></div>
+  <div class="note" style="left: 92px; top: 798px; width: 375px; text-align: center" id="width"></div>
+  <div class="line" style="left: 467px; top: 700px; width: 18px"></div>
+  <div class="note" style="left: 490px; top: 680px; line-height: 1.35" id="pad"></div>
+</div>
+<script>
+const q = new URLSearchParams(location.search)
+const zh = q.get('lang') === 'zh'
+document.getElementById('label').textContent = zh ? '结算页 — 手机' : 'Checkout — Mobile'
+document.getElementById('width').textContent = zh ? '支付栏：撑满屏幕宽度' : 'Pay bar: full width'
+document.getElementById('pad').innerHTML = zh ? '左右<br>16 px' : '16 px<br>sides'
+document.getElementById('frame').src = `checkout.html?fixed=1&lang=${zh ? 'zh' : 'en'}`
+</script>
+</body>
+</html>

@@ -15,3 +15,6 @@ node_modules/
 
 # Test images: made by scripts/test-images.sh, or kept locally
 test-images/
+
+# The demo video, rendered by promo/render.sh (the README links the uploaded copies)
+promo/out/

@@ -17,6 +17,7 @@ types/index.d.ts     # the mod's $.state contract
 tests/               # claude plugin test suite
 scripts/e2e.sh       # end-to-end check in a real session (hc)
 scripts/test-images.sh # makes test-images/generated (ImageMagick)
+promo/               # the demo video: an HTML animation, rendered by promo/render.sh
 ```
 
 ## Running it from a checkout
