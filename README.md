@@ -45,6 +45,16 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 - Claude Code with mod (hooks module) support.
 - To convert images (JPEG/GIF/WebP to PNG, and to pixels for block mode): `sips` (built into macOS) or [ImageMagick](https://imagemagick.org/) (`magick`) on `PATH`.
 
+### Update
+
+Claude Code installs a new version when this marketplace offers one. Auto-update is off for marketplaces other than Anthropic's, so update by hand:
+
+```sh
+claude plugin update term-images@claude-mod-term-images
+```
+
+or turn auto-update on: in `/plugin`, open **Marketplaces**, select `claude-mod-term-images` and turn auto-update on. The new version loads in your next session, or after `/reload-plugins`.
+
 ## Terminals
 
 Claude Code draws the pictures itself, and only in some terminals. Everywhere else this mod draws half-block (`▀`) colour cells.

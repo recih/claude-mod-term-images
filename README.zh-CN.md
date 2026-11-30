@@ -45,6 +45,16 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 - 支持 mod（hooks 模块）的 Claude Code。
 - 图片转换（JPEG/GIF/WebP 转 PNG，以及色块模式的像素转换）需要 `PATH` 上有 `sips`（macOS 自带）或 [ImageMagick](https://imagemagick.org/)（`magick`）。
 
+### 更新
+
+这个 marketplace 发布新版本后，Claude Code 才会安装新版本。非 Anthropic 官方的 marketplace 默认不自动更新，可以手动更新：
+
+```sh
+claude plugin update term-images@claude-mod-term-images
+```
+
+或者打开自动更新：在 `/plugin` 里进入 **Marketplaces**，选中 `claude-mod-term-images`，打开 auto-update。新版本在下次会话或执行 `/reload-plugins` 后生效。
+
 ## 终端支持
 
 图片由 Claude Code 自己绘制，只有部分终端能显示；其他终端里，这个 mod 用半块字符（`▀`）色块显示。
