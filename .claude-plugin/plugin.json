@@ -1,6 +1,6 @@
 {
   "name": "term-images",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shows a session's images in the terminal: pasted images above the prompt before sending, and images in the transcript (sent pastes, Read and MCP results)",
   "author": {
     "name": "recih"
