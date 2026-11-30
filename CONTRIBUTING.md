@@ -57,3 +57,4 @@ It needs herdr-core's `hc` (on `PATH`, or `HC=/path/to/hc`), `claude`, and Image
 - Declare every `$.state` value in `types/index.d.ts`.
 - Add a test for each behaviour you change.
 - Add a line to `CHANGELOG.md` under *Unreleased*.
+- Write commit messages as [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `feat: ...`, `fix: ...`, `docs: ...`, `test: ...`, `chore: ...`.
