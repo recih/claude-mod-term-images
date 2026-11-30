@@ -132,6 +132,8 @@ describe('drawing', () => {
       viewport: VIEWPORT,
     })
     expect(await ui.find({ type: 'Image', key: '1370685c-2c3d-4377-b304-000000000000#0' })).toBeDefined()
+    // A paste has no file to name: its caption names its tag.
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[Image \\#1 ↗](#term-images-open-1370685c-2c3d-4377-b304-000000000000%230)')
     await ui.unmount()
   })
 

@@ -9,7 +9,8 @@ import type { Box, Size } from './pixels'
 
 type Mode = 'image' | 'blocks' | 'off'
 /** A picture to draw, by a stable id; `path` the file it came from, when one is known. */
-type Found = { id: string; picture: TermImagesPicture; path?: string }
+/** `label` names a picture with no file in its caption: a paste's `Image #N`. */
+type Found = { id: string; picture: TermImagesPicture; path?: string; label?: string }
 type Png = Size & { data: string }
 type Icons = 'unicode' | 'nerd-font' | 'none'
 type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons; assistantImages: boolean }
@@ -266,7 +267,13 @@ export const register: Register = (on, options) => {
     if (pictures.length === 0) {
       return next(e)
     }
-    const found = pictures.map((picture, i) => ({ id: `${e.requestId}#${i}`, picture }))
+    // The row's images come in the order of its tags; with as many tags, each is named by its own.
+    const numbers = imageNumbers(e.props.text)
+    const found = pictures.map((picture, i) => ({
+      id: `${e.requestId}#${i}`,
+      picture,
+      label: numbers.length === pictures.length ? `Image #${numbers[i]}` : undefined,
+    }))
 
     return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport, e.props.isExpanded)
   })
@@ -527,7 +534,8 @@ type CaptionLinks = { expand: string; open: string }
 /**
  * A picture's caption: one link opening it, its file's name (cut to the
  * picture's width) with the open icon, then the expand icon: `cat.png ↗ ↕`.
- * A picture with no file has the icons alone. With icons none, words, and
+ * A picture with no file has its label in the name's place (a paste's
+ * `Image #2 ↗ ↕`), or the icons alone. With icons none, words, and
  * the name alone opens it: `cat.png · expand`, or `open · expand`.
  */
 function captionText(
@@ -542,7 +550,7 @@ function captionText(
   const labelWidth = (label: string): number => (config.icons === 'none' ? textWidth(label) : 2)
   const expandWidth = how.canExpand ? separator.length + labelWidth(expand) : 0
   const name =
-    one.path === undefined ? undefined : shortened(fileName(one.path), Math.max(MIN_NAME_COLUMNS, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
+    one.path === undefined ? one.label : shortened(fileName(one.path), Math.max(MIN_NAME_COLUMNS, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
   // Words need no "open" beside a name: the name is the link. An icon marks it as one.
   const open = name === undefined ? labels.open : config.icons === 'none' ? escapeMarkdown(name) : `${escapeMarkdown(name)} ${labels.open}`
 
