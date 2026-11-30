@@ -53,7 +53,20 @@ Claude Code installs a new version when this marketplace offers one. Auto-update
 claude plugin update term-images@claude-mod-term-images
 ```
 
-or turn auto-update on: in `/plugin`, open **Marketplaces**, select `claude-mod-term-images` and turn auto-update on. The new version loads in your next session, or after `/reload-plugins`.
+or turn auto-update on, so Claude Code updates it in the background after it starts: add this to `~/.claude/settings.json`:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "claude-mod-term-images": {
+      "source": { "source": "github", "repo": "recih/claude-mod-term-images" },
+      "autoUpdate": true
+    }
+  }
+}
+```
+
+The new version loads in your next session, or after `/reload-plugins`.
 
 ## Terminals
 

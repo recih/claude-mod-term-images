@@ -53,7 +53,20 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 claude plugin update term-images@claude-mod-term-images
 ```
 
-或者打开自动更新：在 `/plugin` 里进入 **Marketplaces**，选中 `claude-mod-term-images`，打开 auto-update。新版本在下次会话或执行 `/reload-plugins` 后生效。
+或者打开自动更新，让 Claude Code 启动后在后台自动更新：在 `~/.claude/settings.json` 里加上：
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "claude-mod-term-images": {
+      "source": { "source": "github", "repo": "recih/claude-mod-term-images" },
+      "autoUpdate": true
+    }
+  }
+}
+```
+
+新版本在下次会话或执行 `/reload-plugins` 后生效。
 
 ## 终端支持
 
