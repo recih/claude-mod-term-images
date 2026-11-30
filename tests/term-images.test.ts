@@ -218,6 +218,33 @@ describe('drawing', () => {
     await again.unmount()
   })
 
+  // auto's first guess, by the terminal's environment; the probe corrects it.
+  const TERMINALS: [string, Record<string, string>, boolean][] = [
+    ['Ghostty (and herdr desktop, built on it)', { TERM_PROGRAM: 'ghostty' }, true],
+    ['kitty', { TERM: 'xterm-kitty', KITTY_WINDOW_ID: '1' }, true],
+    ['iTerm2', { TERM_PROGRAM: 'iTerm.app', LC_TERMINAL: 'iTerm2' }, true],
+    ['tmux', { TERM_PROGRAM: 'tmux', TMUX: '/tmp/tmux-501/default,1,0' }, true],
+    ['WezTerm with CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1', { TERM_PROGRAM: 'WezTerm', CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' }, true],
+    ['WezTerm', { TERM_PROGRAM: 'WezTerm' }, false],
+    ['GNU screen, even in Ghostty', { TERM_PROGRAM: 'ghostty', STY: '4242.pts-0.host' }, false],
+  ]
+  for (const [name, env, isPicture] of TERMINALS) {
+    test(`auto in ${name}: ${isPicture ? 'pictures' : 'colour cells'}`, async ($, on) => {
+      engine(on)
+      on('env.get', ($, e) => ({ value: env[e.name] }))
+      const ui = await $.ui.mount({
+        plugin: 'term-images',
+        surface: 'terminal',
+        component: 'ToolResult',
+        requestId: 'toolu_t1',
+        props: { tool_use_id: 'toolu_t1', tool: 'Read', output: READ_RESULT, isErrored: false },
+        viewport: VIEWPORT,
+      })
+      expect((await ui.find({ type: 'Image' })) !== undefined).toBe(isPicture)
+      await ui.unmount()
+    })
+  }
+
   test('off leaves the engine row alone', { options: { mode: 'off' } }, async ($, on) => {
     engine(on)
     const ui = await $.ui.mount({
@@ -613,6 +640,23 @@ describe('drafts', () => {
     const after = await $.ui.mount({ plugin: 'term-images', surface: 'terminal', component: 'AbovePrompt', props: BAND, viewport: VIEWPORT })
     expect(await after.find({ type: 'Image' })).toBeUndefined()
     await after.unmount()
+  })
+
+  test('in tmux and iTerm2, which draw no file source, a pasted PNG is sent as bytes', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    on('prompt.read', () => ({ value: { text: '[Image #1]', cursor: 10 } }))
+    // Small enough to draw as it is: no conversion.
+    cache(on, { [`${DIR}/1.png`]: pngHead(200, 100) }, { ...UNIX, env: { ...UNIX.env, TMUX: '/tmp/tmux-501/default,1,0' } })
+
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+    await clock.advance(200)
+    const band = await $.ui.mount({ plugin: 'term-images', surface: 'terminal', component: 'AbovePrompt', props: BAND, viewport: VIEWPORT })
+    await settle(clock)
+    const source = (await band.find({ type: 'Image' }))?.props.source as Record<string, unknown> | undefined
+    expect(source?.png).toBe(toBase64(pngHead(200, 100)))
+    expect(source?.file).toBeUndefined()
+    await band.unmount()
   })
 
   test('on Windows the cache is found under TEMP, in a folder named claude', { options: { mode: 'image' } }, async ($, on) => {

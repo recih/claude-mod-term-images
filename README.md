@@ -1,23 +1,28 @@
+<div align="center">
+
+<img src=".claude-plugin/icon.png" width="140" alt="term-images">
+
 # term-images
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+**Images, right in your Claude Code terminal.**
+
+[![Claude Code mod](https://img.shields.io/badge/Claude_Code-mod-d97757)](https://claude.com/claude-code)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+English · [简体中文](README.zh-CN.md)
+
+</div>
+
+https://github.com/user-attachments/assets/e658140f-b063-41d9-80b2-7dfc3db6caad
+
+## Features
 
 A [Claude Code](https://claude.com/claude-code) mod that shows a session's images right in the terminal:
 
-- **Pasted images, before you send them**: each `[Image #N]` in the prompt box gets a thumbnail tile above the prompt.
-- **Images in the transcript**: sent pastes under their prompt row, and image results from `Read` and MCP tools under their tool row (folded `Read` groups too).
-- **Image files named in Claude's replies**: a path such as `out/cat.png` in a reply's text, when the file is on disk, is drawn under the reply.
-
-## How it draws
-
-| Mode     | What you get                                                         |
-| -------- | -------------------------------------------------------------------- |
-| `auto`   | Kitty graphics in Ghostty or kitty, half-block colour cells elsewhere (default) |
-| `image`  | Always kitty graphics                                                 |
-| `blocks` | Always half-block (`▀`) colour cells: works in any truecolour terminal |
-| `off`    | Draws nothing                                                         |
-
-If Claude Code decides your terminal can't show kitty images, `auto` falls back to blocks. Starting Claude Code with `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` makes it draw them anyway.
+- 📋 **Pasted images, before you send them**: each `[Image #N]` in the prompt box gets a thumbnail tile above the prompt.
+- 💬 **Images in the transcript**: sent pastes under their prompt row, and image results from `Read` and MCP tools under their tool row (folded `Read` groups too).
+- 📎 **Image files named in Claude's replies**: a path such as `out/cat.png` in a reply's text, when the file is on disk, is drawn under the reply.
+- 🔍 **Expand and open**: a click draws a picture at the terminal's width, or opens it in your image viewer.
 
 ## Install
 
@@ -40,6 +45,25 @@ claude plugin install term-images --marketplace recih/claude-mod-term-images
 - Claude Code with mod (hooks module) support.
 - To convert images (JPEG/GIF/WebP to PNG, and to pixels for block mode): `sips` (built into macOS) or [ImageMagick](https://imagemagick.org/) (`magick`) on `PATH`.
 
+## Terminals
+
+Claude Code draws the pictures itself, and only in some terminals. Everywhere else this mod draws half-block (`▀`) colour cells.
+
+| Terminal | What you get |
+| -------- | ------------ |
+| <img src="https://raw.githubusercontent.com/ghostty-org/ghostty/4344d66ff2b8c9d865bc648d5ae4f96abed3757a/images/icons/icon_128@2x.png" width="20" height="20" alt="" align="absmiddle"> [Ghostty](https://ghostty.org/) | Pictures |
+| <img src="https://raw.githubusercontent.com/kovidgoyal/kitty/3ad61c0e53da81d798fc910e3c74b885cf190ac2/logo/kitty.svg" width="20" height="20" alt="" align="absmiddle"> [kitty](https://sw.kovidgoyal.net/kitty/) | Pictures |
+| <img src="https://raw.githubusercontent.com/herdrdev/herdr/e8d7d9705a7a2c89cef4dd42079379f05685af87/assets/logo.png" width="20" height="20" alt="" align="absmiddle"> [herdr desktop](https://herdr.dev/) | Pictures (it is built on Ghostty) |
+| <img src="https://raw.githubusercontent.com/gnachman/iTerm2/d47d14052426f7a54fb5c159519f18a9ab1cf8b9/images/AppIcon.png" width="20" height="20" alt="" align="absmiddle"> [iTerm2](https://iterm2.com/) 3.5 and later | Pictures in Claude Code's fullscreen mode (`/tui fullscreen`) only |
+| tmux 3.3 and later | Pictures with `set -g allow-passthrough on` and `set -g focus-events on`, in a terminal above that draws them |
+| WezTerm, Konsole, [Rio](https://rioterm.com/) | Colour cells. They implement kitty graphics, but Claude Code draws pictures only where it knows Unicode placeholders work: see below |
+| Windows Terminal, VS Code, Warp, Alacritty, GNU screen and others | Colour cells |
+
+`auto` tries pictures in the terminals above, and turns to colour cells once Claude Code says it draws none there (iTerm2 outside fullscreen, tmux without passthrough); `/term-images status` says why.
+
+> [!TIP]
+> In a terminal that draws kitty graphics with Unicode placeholders but that Claude Code does not know, start Claude Code with `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` and it draws them (Rio needs its `kitty-unicode` protocol option; WezTerm's placeholders are [reported broken](https://github.com/wezterm/wezterm/issues/7807)). Don't set it inside GNU screen, tmux older than 3.3, a tmux popup, or tmux without `allow-passthrough`: there you get an empty box instead.
+
 ## Usage
 
 The `/term-images` command switches the mode for the current session:
@@ -52,6 +76,13 @@ The `/term-images` command switches the mode for the current session:
 /term-images image
 /term-images blocks
 ```
+
+| Mode     | What you get                                                         |
+| -------- | -------------------------------------------------------------------- |
+| `auto`   | Pictures in the terminals above that draw them, half-block colour cells elsewhere (default) |
+| `image`  | Always pictures (kitty graphics)                                      |
+| `blocks` | Always half-block (`▀`) colour cells: works in any truecolour terminal |
+| `off`    | Draws nothing                                                         |
 
 ### Image files named in replies
 
@@ -72,13 +103,13 @@ The `icons` setting picks the icons: `unicode` (`↕`, `↗`, in most fonts), `n
 
 Set these in the plugin's options (`/plugin` → term-images):
 
-| Option       | Default | Meaning                                    |
-| ------------ | ------- | ------------------------------------------ |
-| `mode`       | `auto`  | `auto`, `image`, `blocks` or `off`         |
-| `maxRows`    | `8`     | The tallest an inline image is drawn, in terminal rows |
-| `maxColumns` | `64`    | The widest an inline image is drawn, in terminal columns |
-| `icons`      | `unicode` | Link icons: `unicode`, `nerd-font` or `none` |
-| `assistantImages` | `true` | Draw the image files Claude's replies name |
+| Option            | Default   | Meaning                                                  |
+| ----------------- | --------- | -------------------------------------------------------- |
+| `mode`            | `auto`    | `auto`, `image`, `blocks` or `off`                       |
+| `maxRows`         | `8`       | The tallest an inline image is drawn, in terminal rows   |
+| `maxColumns`      | `64`      | The widest an inline image is drawn, in terminal columns |
+| `icons`           | `unicode` | Link icons: `unicode`, `nerd-font` or `none`             |
+| `assistantImages` | `true`    | Draw the image files Claude's replies name               |
 
 ## Development
 

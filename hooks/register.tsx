@@ -109,7 +109,9 @@ done
 exit 1`
 
 let config: Config = { mode: 'auto', maxRows: 8, maxColumns: 64, icons: 'unicode', assistantImages: true }
-let detected: Promise<'image' | 'blocks'> | undefined
+/** What the terminal is first guessed to draw; the probe's answer corrects it. */
+type Terminal = { mode: 'image' | 'blocks'; readsFiles: boolean }
+let detected: Promise<Terminal> | undefined
 let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
 /** Calls whose result has been drawn as a ToolResult of its own, by tool_use_id. */
@@ -146,6 +148,7 @@ export const register: Register = (on, options) => {
     icons: ICON_SETS.find(one => one === options.icons) ?? 'unicode',
     assistantImages: options.assistantImages !== false && options.assistantImages !== 'false',
   }
+  detected = undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -170,14 +173,14 @@ export const register: Register = (on, options) => {
     const why = await read($, imageless)
     const how =
       mode === 'image'
-        ? 'kitty graphics (Ghostty, kitty)'
+        ? 'pictures (kitty graphics)'
         : mode === 'blocks'
           ? 'half-block colour cells'
           : 'off'
-    const fallback =
-      mode === 'blocks' && why !== null
-        ? `\nClaude Code draws no kitty images in this terminal (${why}). Started with CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 it does.`
-        : ''
+    const fix = why === null ? '' : /tmux/i.test(why)
+      ? ' In tmux 3.3 or later, `set -g allow-passthrough on` and `set -g focus-events on` let it.'
+      : ' In a terminal that draws kitty graphics with Unicode placeholders (not inside screen or tmux), starting Claude Code with CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1 lets it.'
+    const fallback = mode === 'blocks' && why !== null ? `\nClaude Code draws no pictures in this terminal (${why}).${fix}` : ''
 
     return { text: `Inline images: ${how}.${fallback}` }
   })
@@ -215,7 +218,7 @@ export const register: Register = (on, options) => {
     const { Box, Text } = ui
     const engine = await next(e)
     const boxes = fitTiles(list.map(one => one.size), e.props.maxRows, e.props.bodyColumns)
-    const isFileless = (await read($, fileless)) !== null
+    const isFileless = (await read($, fileless)) !== null || !(await terminal($)).readsFiles
     // A file the terminal reads costs the drawing nothing; bytes share its budget.
     const share = list.filter(one => !isFileDrawn(one, mode, isFileless)).length
     const tiles = await Promise.all(
@@ -875,31 +878,41 @@ async function modeFor($: EngineInterface): Promise<Mode> {
   if ((await read($, imageless)) !== null) {
     return 'blocks'
   }
+  return (await terminal($)).mode
+}
+
+function terminal($: EngineInterface): Promise<Terminal> {
   detected ??= detect($)
 
   return detected
 }
 
-// A first guess: Image draws through kitty's Unicode placeholders, which kitty
-// and Ghostty have; tmux passes no graphics through. The engine's own verdict,
-// read by the probe, replaces it.
-async function detect($: EngineInterface): Promise<'image' | 'blocks'> {
-  const [program, kitty, term, tmux] = await Promise.all([
+// A first guess at where Claude Code draws an Image as a picture: kitty and
+// Ghostty (and terminals built on it, such as herdr desktop), iTerm2 3.5 under
+// fullscreen rendering, tmux with passthrough on, and anywhere with
+// CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1. Where it does not after all (iTerm2
+// outside fullscreen, tmux without passthrough), the probe's answer turns
+// `auto` to blocks. iTerm2 and tmux take bytes only: a file source draws the alt.
+// GNU screen passes no graphics through at all.
+async function detect($: EngineInterface): Promise<Terminal> {
+  const [program, lcTerminal, kitty, term, tmux, screen, force] = await Promise.all([
     $.env.get('TERM_PROGRAM'),
+    $.env.get('LC_TERMINAL'),
     $.env.get('KITTY_WINDOW_ID'),
     $.env.get('TERM'),
     $.env.get('TMUX'),
+    $.env.get('STY'),
+    $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES'),
   ])
-  if (tmux) {
-    return 'blocks'
-  }
-  const isKittyGraphics =
-    program === 'ghostty' ||
-    kitty !== undefined ||
-    term === 'xterm-kitty' ||
-    term === 'xterm-ghostty'
+  const isTmux = tmux !== undefined && tmux !== ''
+  const isITerm = program === 'iTerm.app' || lcTerminal === 'iTerm2'
+  const isKittyGraphics = program === 'ghostty' || kitty !== undefined || term === 'xterm-kitty' || term === 'xterm-ghostty'
+  const isScreen = screen !== undefined && screen !== ''
+  const canDraw = !isScreen && (force === '1' || isTmux || isITerm || isKittyGraphics)
+  const found: Terminal = { mode: canDraw ? 'image' : 'blocks', readsFiles: !isTmux && !isITerm }
+  trace($, `terminal: ${program ?? lcTerminal ?? term ?? 'unknown'}${isTmux ? ' in tmux' : ''}: ${found.mode}${found.readsFiles ? '' : ', bytes only'}`)
 
-  return isKittyGraphics ? 'image' : 'blocks'
+  return found
 }
 
 async function promptImages(
@@ -1325,8 +1338,8 @@ function probe(
             const reason = result.deny
             if (reason?.includes('cannot read files on this machine') === true) {
               await update($, fileless, () => reason)
-            } else if (reason?.startsWith('the Image draws its alt here') === true) {
-              await update($, imageless, () => reason)
+            } else if (reason !== undefined && (reason.startsWith('the Image draws its alt here') || result.fix === 'tmux-passthrough')) {
+              await update($, imageless, () => (result.fix === 'tmux-passthrough' && !/tmux/i.test(reason) ? `tmux: ${reason}` : reason))
             }
           },
           (error: unknown) => trace($, `probe ${at}: ${String(error)}`),

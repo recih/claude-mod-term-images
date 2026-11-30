@@ -16,6 +16,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - `maxRows` defaults to 8 rows, not 16: pictures in the transcript take half the height. A caption's file name keeps at least 16 columns, past a narrow picture's width.
+- `auto` also tries pictures in iTerm2, inside tmux and wherever `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` is set, not only in kitty and Ghostty, and turns to colour cells once Claude Code says it draws none there; inside GNU screen it draws colour cells. In iTerm2 and tmux, which draw no file source, pasted PNGs are sent as bytes. `/term-images status` says how to let tmux pass pictures through, and the README lists what each terminal draws.
 
 - Several images under one transcript row (a folded `Read` group, a prompt with more than one paste) sit side by side and wrap at the terminal's width, instead of one per line.
 - "could not be drawn" says why (the shell and its error), so a failure can be told apart without `claude --debug`.
