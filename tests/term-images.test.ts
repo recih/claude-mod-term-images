@@ -218,6 +218,48 @@ describe('drawing', () => {
     await again.unmount()
   })
 
+  test('a conversion past what a process answers is made again smaller', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const sides: (string | undefined)[] = []
+    // As a detailed JPEG does: over 4 MiB of base64 at its own size, and still at 1600.
+    on('process.run', ($, e) => {
+      const side = e.argv[5]
+      sides.push(side)
+      const isStdoutTruncated = side === '0' || side === '1600'
+      return { value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated, isStderrTruncated: false } }
+    })
+    const jpeg = { type: 'image', file: { base64: toBase64(jpegHead(1980, 1032)), type: 'image/jpeg' } }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: { tool_use_id: 'toolu_10', tool: 'Read', output: jpeg, isErrored: false },
+      viewport: VIEWPORT,
+    })
+    await settle(clock)
+    expect((await ui.find({ type: 'Image', key: 'toolu_10#0' }))?.props.source).toEqual({ png: PNG_1 })
+    expect(sides).toEqual(['0', '1600', '1024'])
+    await ui.unmount()
+  })
+
+  test('a picture too large at every size says so, not "exit 0"', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    on('process.run', () => ({ value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: true, isStderrTruncated: false } }))
+    const jpeg = { type: 'image', file: { base64: toBase64(jpegHead(1980, 1032)), type: 'image/jpeg' } }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolResult',
+      props: { tool_use_id: 'toolu_11', tool: 'Read', output: jpeg, isErrored: false },
+      viewport: VIEWPORT,
+    })
+    await settle(clock)
+    expect(await ui.find({ type: 'Text', text: /could not be drawn: still over 2 MiB at 640 pixels/ })).toBeDefined()
+    await ui.unmount()
+  })
+
   // auto's first guess, by the terminal's environment; the probe corrects it.
   const TERMINALS: [string, Record<string, string>, boolean][] = [
     ['Ghostty (and herdr desktop, built on it)', { TERM_PROGRAM: 'ghostty' }, true],

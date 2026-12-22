@@ -1118,8 +1118,8 @@ async function toPng($: EngineInterface, picture: TermImagesPicture): Promise<Pn
   const sides = size === null ? ['0', '1600', '1024', '640'] : ['1600', '1024', '640']
   for (const side of sides) {
     const data = await convert($, picture.data, ['png', side, '0'])
-    const converted = pngSize(data)
-    if (converted !== null && decodedSize(data) <= MAX_PNG_BYTES) {
+    const converted = data === null ? null : pngSize(data)
+    if (data !== null && converted !== null && decodedSize(data) <= MAX_PNG_BYTES) {
       return { data, ...converted }
     }
   }
@@ -1147,8 +1147,8 @@ function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: numb
       for (let tries = 0; tries < 5; tries += 1) {
         try {
           const data = await convert($, png.data, ['png', String(target), '0'])
-          const size = pngSize(data)
-          if (size !== null && data.length <= budget) {
+          const size = data === null ? null : pngSize(data)
+          if (data !== null && size !== null && data.length <= budget) {
             return { data, ...size }
           }
         } catch (error) {
@@ -1172,6 +1172,9 @@ function rasterCells($: EngineInterface, id: string, png: Png, box: Box): string
     async (): Promise<string | null> => {
       try {
         const bmp = await convert($, png.data, ['bmp', String(box.columns), String(box.rows * 2)])
+        if (bmp === null) {
+          throw new Error('too large')
+        }
         return toCells(parseBmp(fromBase64(bmp)), box)
       } catch (error) {
         trace($, `raster ${id}: ${String(error)}`)
@@ -1237,18 +1240,22 @@ function retryLater($: EngineInterface, key: string): void {
   })
 }
 
-async function convert($: EngineInterface, data: string, args: readonly string[]): Promise<string> {
+/**
+ * The picture CONVERT makes, as base64; null when it is more than a process
+ * answers (4 MiB), so a caller can ask for a smaller one.
+ */
+async function convert($: EngineInterface, data: string, args: readonly string[]): Promise<string | null> {
   const sh = await shellFor($)
   const { exitCode, stdout, stderr, isStdoutTruncated } = await $.process
     .run([sh, '-c', CONVERT, 'term-images', ...args], { stdin: data, timeoutMs: 20_000 })
     .catch((error: unknown) => {
       throw new Error(`${sh}: ${briefly(error)}`)
     })
-  if (exitCode !== 0 || isStdoutTruncated) {
+  if (exitCode !== 0) {
     throw new Error(`${sh}: ${stderr.trim().slice(0, 200) || `exit ${exitCode}`}`)
   }
 
-  return stdout.trim()
+  return isStdoutTruncated ? null : stdout.trim()
 }
 
 /**

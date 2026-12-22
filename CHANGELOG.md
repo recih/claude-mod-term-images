@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Detailed JPEG, GIF and WebP images showed "could not be drawn: ... exit 0": as a PNG at their own size they were more than a process answers (4 MiB of base64), and the conversion stopped there. It now goes on to the smaller sizes.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
