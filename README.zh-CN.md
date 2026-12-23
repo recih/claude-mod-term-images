@@ -117,10 +117,11 @@ claude plugin update term-images@claude-mod-term-images
 
 - **cat.png ↗**（文件名和图标是同一个链接）：用系统默认的图片浏览器打开原文件（`Read` 读的或回复里提到的文件）；没有原文件时，先把图片另存到临时目录再打开。文件名太长时截掉中间，不超过图的宽度；没有原文件的图（粘贴的、MCP 返回的）只显示 ↗。
 - **↕**：在原地按终端宽度画大图，再点一次恢复。已经按原始大小显示的小图没有这个图标；在 ctrl+o 打开的完整对话记录里，图片本来就画成大图。
+- **↻**：回复里提到的文件后来变了才会出现。图还是当时的，点一下换成文件现在的内容，只换这一条回复里的；换了之后不能再换回旧图。
 
-在 Claude Code 的全屏模式下（能接收鼠标点击）直接单击即可。非全屏模式下只显示文件名和 ↗，按 Ctrl+单击（macOS 上是 Cmd+单击）由终端自己打开原文件；要看大图可以用 ctrl+o。
+在 Claude Code 的全屏模式下（能接收鼠标点击）直接单击即可。非全屏模式下只显示文件名和 ↗（↻ 换成不能点的 `≠`），按 Ctrl+单击（macOS 上是 Cmd+单击）由终端自己打开原文件；要看大图可以用 ctrl+o。
 
-`icons` 设置决定用哪套图标：`unicode`（`↕`、`↗`，大多数字体都能显示）、`nerd-font`（[Nerd Font](https://www.nerdfonts.com/) 里的 Material Design 图标）或 `none`（用文字代替，文件名本身就是打开链接：`cat.png · expand`）。
+`icons` 设置决定用哪套图标：`unicode`（`↕`、`↗`、`↻`，大多数字体都能显示）、`nerd-font`（[Nerd Font](https://www.nerdfonts.com/) 里的 Material Design 图标）或 `none`（用文字代替，文件名本身就是打开链接：`cat.png · expand`）。
 
 ### 设置
 

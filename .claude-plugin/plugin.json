@@ -45,7 +45,7 @@
     "icons": {
       "type": "string",
       "title": "Link icons",
-      "description": "The expand and open icons under a picture, beside its file's name. unicode: ↕ and ↗, in most fonts; nerd-font: Material Design icons, for a Nerd Font; none: words, the file's name alone opening it",
+      "description": "The expand, open and refresh icons under a picture, beside its file's name. unicode: ↕, ↗ and ↻, in most fonts; nerd-font: Material Design icons, for a Nerd Font; none: words, the file's name alone opening it",
       "default": "unicode",
       "options": [
         "unicode",

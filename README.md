@@ -117,10 +117,11 @@ Under each picture in the transcript is a caption, `cat.png ↗ ↕`:
 
 - **cat.png ↗**, one link, opens it in your system's image viewer: its file (a `Read`'s, or one a reply named), or else a copy saved to the temp folder. A long name is cut in the middle to the picture's width; a picture with no file (a paste, an MCP result) has the ↗ alone.
 - **↕** draws it at the terminal's width, in place, and takes it back. A picture already drawn at its own size has none, and in the ctrl+o transcript pictures are drawn large anyway.
+- **↻** appears on a picture under a reply once its file has changed: the reply keeps the old picture, and a click draws the file as it is now in its place, in that reply alone. There is no way back to the old picture.
 
-A plain click works in Claude Code's fullscreen mode, which reports clicks. Outside it only a file's name and ↗ are shown, which a ctrl+click (cmd+click on macOS) lets the terminal open itself; use ctrl+o to see pictures large.
+A plain click works in Claude Code's fullscreen mode, which reports clicks. Outside it only a file's name and ↗ are shown (and a plain `≠` in place of ↻), which a ctrl+click (cmd+click on macOS) lets the terminal open itself; use ctrl+o to see pictures large.
 
-The `icons` setting picks the icons: `unicode` (`↕`, `↗`, in most fonts), `nerd-font` (Material Design icons from a [Nerd Font](https://www.nerdfonts.com/)) or `none` (words, the name alone opening it: `cat.png · expand`).
+The `icons` setting picks the icons: `unicode` (`↕`, `↗`, `↻`, in most fonts), `nerd-font` (Material Design icons from a [Nerd Font](https://www.nerdfonts.com/)) or `none` (words, the name alone opening it: `cat.png · expand`).
 
 ### Settings
 

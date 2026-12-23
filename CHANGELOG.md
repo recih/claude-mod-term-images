@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- A refresh link after a caption, `cat.png ↗ ↕ ↻`, on a picture under a reply whose file has changed since: it shows that the picture is the old one, and a click draws the file as it is now in its place, in that reply alone. Outside fullscreen, which reports no clicks, a mark (`≠`) stands there instead. With `icons` `nerd-font` they are refresh and history icons, with `none` the words `refresh` and `outdated`. A file written again with the same bytes gets neither.
+
 ### Fixed
 
 - An image file written again at the same path still showed its first picture in the replies that named it afterwards. Each reply now draws the file as it was when the reply was first drawn: later replies show the new picture, earlier ones keep theirs. A file written after the reply is drawn however late it comes, and a deleted one keeps its picture.

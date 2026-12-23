@@ -677,6 +677,92 @@ describe('image files named in replies', () => {
     await again.unmount()
   })
 
+  const REFRESH = '#term-images-refresh-reply-1%40%2Fwork%2Fcat.png'
+  for (const [icons, mark] of [['unicode', ` [↻](${REFRESH})`], ['nerd-font', ` [${String.fromCodePoint(0xf0450)}](${REFRESH})`], ['none', ` · [refresh](${REFRESH})`]] as const) {
+    test(`icons ${icons}: a picture whose file has changed since has a refresh link, the new one none`, { options: { mode: 'image', icons } }, async ($, on) => {
+      engine(on)
+      const clock = mock.clock(on)
+      const write = disk(on, { '/work/cat.png': pngHead(200, 100) })
+      await start($, on)
+      const first = await $.ui.mount(reply('cat.png'))
+      await settle(clock)
+      const before = String((await first.find({ type: 'Markdown' }))?.props.text)
+      // Written again with the same bytes: still this picture.
+      write('/work/cat.png', pngHead(200, 100), LONG_AGO + 1)
+      await clock.advance(1_000)
+      await settle(clock)
+      expect((await first.find({ type: 'Markdown' }))?.props.text).toBe(before)
+
+      write('/work/cat.png', pngHead(100, 200), LONG_AGO + 2)
+      const second = await $.ui.mount(reply('cat.png', {}, 'reply-2'))
+      await clock.advance(1_000)
+      await settle(clock)
+      expect((await first.find({ type: 'Markdown' }))?.props.text).toBe(`${before}${mark}`)
+      expect((await second.find({ type: 'Markdown' }))?.props.text).not.toContain('refresh')
+      await first.unmount()
+      await second.unmount()
+    })
+  }
+
+  test('refresh draws the file as it is now in that reply alone, and the link goes until it changes again', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const [v1, v2, v3] = [pngHead(200, 100), pngHead(100, 200), pngHead(200, 200)]
+    const logs: string[] = []
+    on('ui.log', ($, e) => {
+      logs.push(JSON.stringify(e))
+      return { value: undefined }
+    })
+    const write = disk(on, { '/work/cat.png': v1 })
+    await start($, on)
+    const first = await $.ui.mount(reply('cat.png'))
+    const other = await $.ui.mount(reply('cat.png', {}, 'reply-2'))
+    const source = async (ui: typeof first) => (await ui.find({ type: 'Image' }))?.props.source
+    const caption = async () => String((await first.find({ type: 'Markdown' }))?.props.text)
+    const pass = async () => {
+      await clock.advance(1_000)
+      await settle(clock)
+    }
+    await settle(clock)
+    write('/work/cat.png', v2, LONG_AGO + 1)
+    await pass()
+
+    await first.press({ key: 'caption:reply-1@/work/cat.png', link: { href: REFRESH } })
+    await settle(clock)
+    expect(await source(first)).toEqual({ png: toBase64(v2) })
+    expect(await source(other)).toEqual({ png: toBase64(v1) })
+    expect(await caption()).not.toContain('↻')
+
+    write('/work/cat.png', v3, LONG_AGO + 2)
+    await pass()
+    await pass()
+    expect(await source(first)).toEqual({ png: toBase64(v2) })
+    expect(await caption()).toContain('↻')
+
+    // Gone by the time it is pressed: the picture stays.
+    write('/work/cat.png', undefined)
+    await first.press({ key: 'caption:reply-1@/work/cat.png', link: { href: REFRESH } })
+    await settle(clock)
+    expect(await source(first)).toEqual({ png: toBase64(v2) })
+    expect(logs.join(' ')).toContain('could not refresh the picture')
+    await first.unmount()
+    await other.unmount()
+  })
+
+  test('outside fullscreen, which reports no clicks, a changed file is marked with no link', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const write = disk(on, { '/work/cat.png': pngHead(200, 100) })
+    await start($, on)
+    const ui = await $.ui.mount({ ...reply('cat.png'), viewport: { ...VIEWPORT, isFullscreen: false } })
+    await settle(clock)
+    write('/work/cat.png', pngHead(100, 200))
+    await clock.advance(1_000)
+    await settle(clock)
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('[cat.png ↗](file:///work/cat.png) ≠')
+    await ui.unmount()
+  })
+
   test('a file still being written is followed until it is whole, then kept', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
     const clock = mock.clock(on)

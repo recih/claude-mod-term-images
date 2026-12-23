@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Elements, EngineInterface, ImageSource, Register, RenderElement, RenderViewport } from 'claude-code'
+import type { Elements, EngineInterface, FsStat, ImageSource, Register, RenderElement, RenderViewport } from 'claude-code'
 
 import type { TermImagesDraft, TermImagesFormat, TermImagesMode, TermImagesPicture } from '../types'
 import { fileName, imageMentions, resolveMention, shortened, textWidth } from './mentions'
@@ -11,10 +11,13 @@ type Mode = 'image' | 'blocks' | 'off'
 /** A picture to draw, by a stable id; `path` the file it came from, when one is known. */
 /** `label` names a picture with no file in its caption: a paste's `Image #N`. */
 /** `version` tells apart the contents a file has had, so each is converted anew. */
-type Found = { id: string; picture: TermImagesPicture; path?: string; label?: string; version?: string }
+/** `refresh`, where the file has other contents by now: draws those in this picture's place. */
+type Found = { id: string; picture: TermImagesPicture; path?: string; label?: string; version?: string; refresh?: () => Promise<void> }
 /**
  * A file one reply names, with the picture that reply draws: undefined until
- * looked for, null where there is none. Once `isSettled`, it is looked at no more.
+ * looked for, null where there is none. Once `isSettled` it stays, and the file
+ * is looked at only to tell whether the picture `isOutdated`: `checked` is the
+ * version last compared with it.
  */
 type Mentioned = {
   path: string
@@ -23,6 +26,8 @@ type Mentioned = {
   picture: TermImagesPicture | null | undefined
   failures: number
   isSettled: boolean
+  checked: string | undefined
+  isOutdated: boolean
 }
 type Png = Size & { data: string }
 type Icons = 'unicode' | 'nerd-font' | 'none'
@@ -68,16 +73,20 @@ const ICON_SETS: readonly Icons[] = ['unicode', 'nerd-font', 'none']
 /**
  * The caption links' icons. unicode: arrows most fonts have. nerd-font:
  * Material Design icons a Nerd Font has (arrow-expand, arrow-collapse,
- * open-in-new), in the supplementary private use area. none: words.
+ * open-in-new), in the supplementary private use area. none: words. A picture
+ * whose file has changed since has `refresh` (refresh), or where no click is
+ * reported, the mark `outdated` (history), no link.
  */
-const LABELS: Record<Icons, { expand: string; collapse: string; open: string }> = {
-  unicode: { expand: '↕', collapse: '↕', open: '↗' },
+const LABELS: Record<Icons, { expand: string; collapse: string; open: string; refresh: string; outdated: string }> = {
+  unicode: { expand: '↕', collapse: '↕', open: '↗', refresh: '↻', outdated: '≠' },
   'nerd-font': {
     expand: String.fromCodePoint(0xf0616),
     collapse: String.fromCodePoint(0xf0615),
     open: String.fromCodePoint(0xf03cc),
+    refresh: String.fromCodePoint(0xf0450),
+    outdated: String.fromCodePoint(0xf02da),
   },
-  none: { expand: 'expand', collapse: 'collapse', open: 'open' },
+  none: { expand: 'expand', collapse: 'collapse', open: 'open', refresh: 'refresh', outdated: 'outdated' },
 }
 
 // base64 on stdin -> converted picture as base64 on stdout.
@@ -102,7 +111,7 @@ base64 < "$d/out" | tr -d '\\n'`
 
 /** How often the prompt box is read for `[Image #N]` tags: a paste raises no `prompt.edit`. */
 const DRAFT_POLL_MS = 200
-/** How often a file a reply names is looked for while it is missing, or still being written. */
+/** How often the files replies name are looked at: for one missing, still being written, or changed since. */
 const MENTION_POLL_MS = 1_000
 /** A file changed less than this ago may still be being written. */
 const WRITING_MS = 1_000
@@ -391,9 +400,15 @@ export const register: Register = (on, options) => {
     const there = files.filter(one => one.picture !== null)
     const shown = there.slice(0, MAX_MENTIONED)
     const more = there.length - shown.length
-    const found = shown.flatMap(({ path, picture, version }) =>
-      picture === null || picture === undefined ? [] : [{ id: `${e.requestId}@${path}`, picture, path, version }],
-    )
+    const found = shown.flatMap((file): Found[] => {
+      const { path, picture, version, isOutdated } = file
+      if (picture === null || picture === undefined) {
+        return []
+      }
+      const refresh = isOutdated ? () => refreshMention($, file) : undefined
+
+      return [{ id: `${e.requestId}@${path}`, picture, path, version, refresh }]
+    })
     const reading = files.filter(one => one.picture === undefined).length
     traceOnce($, `AssistantMessage ${e.requestId}: ${mentions.length} image path(s), ${there.length - reading} on disk, ${reading} being looked for`)
     if (found.length === 0) {
@@ -444,7 +459,16 @@ async function mentionedFiles(
     const key = `${rowKey(site)}@${resolved}`
     let file = mentioned.get(key)
     if (file === undefined) {
-      file = { path: resolved, format, version: undefined, picture: undefined, failures: 0, isSettled: false }
+      file = {
+        path: resolved,
+        format,
+        version: undefined,
+        picture: undefined,
+        failures: 0,
+        isSettled: false,
+        checked: undefined,
+        isOutdated: false,
+      }
       mentioned.set(key, file)
       const added = file
       // From a timer, as `made` does: a dropped drawing aborts what it started.
@@ -455,22 +479,31 @@ async function mentionedFiles(
   })
 }
 
-/** Looks again for the named files that are missing, or were still being written. */
+/** Looks again at the named files: all but those with nothing left to learn. */
 async function checkMentions($: EngineInterface): Promise<void> {
   if (isCheckingMentions) {
     return
   }
   isCheckingMentions = true
   try {
-    await followMentions($, [...mentioned.values()].filter(file => !file.isSettled))
+    await followMentions($, [...mentioned.values()].filter(file => !file.isSettled || (file.picture && !file.isOutdated)))
   } finally {
     isCheckingMentions = false
   }
 }
 
 async function followMentions($: EngineInterface, files: readonly Mentioned[]): Promise<void> {
+  // Many replies may name one file: it is looked at once for all of them.
+  const stats = new Map<string, Promise<FsStat | undefined>>()
   try {
-    const changed = await Promise.all(files.map(file => followMention($, file)))
+    const changed = await Promise.all(
+      files.map(async file => {
+        const looked = stats.get(file.path) ?? $.fs.stat(file.path).catch(() => undefined)
+        stats.set(file.path, looked)
+
+        return followMention($, file, await looked)
+      }),
+    )
     if (changed.includes(true)) {
       releaseOldest()
       $.ui.invalidate('ui.render')
@@ -480,9 +513,11 @@ async function followMentions($: EngineInterface, files: readonly Mentioned[]): 
   }
 }
 
-/** Looks at a named file, and settles its picture once it has one; answers whether that changed. */
-async function followMention($: EngineInterface, file: Mentioned): Promise<boolean> {
-  const stat = await $.fs.stat(file.path).catch(() => undefined)
+/**
+ * Settles a named file's picture once it has one, and after that tells whether
+ * the file still holds it; answers whether what is drawn changed.
+ */
+async function followMention($: EngineInterface, file: Mentioned, stat: FsStat | undefined): Promise<boolean> {
   if (stat === undefined) {
     const isFirstLook = file.picture === undefined
     file.picture ??= null
@@ -492,6 +527,18 @@ async function followMention($: EngineInterface, file: Mentioned): Promise<boole
     return isFirstLook
   }
   const version = `${stat.mtimeMs}-${stat.size}`
+  const isWhole = await isWritten($, stat)
+  if (file.isSettled) {
+    if (version === file.checked || !isWhole) {
+      return false
+    }
+    // Written again with the same bytes, the file still holds this picture.
+    const current = await contentsOf($, file, version)
+    file.checked = version
+    file.isOutdated = current?.data !== file.picture?.data
+
+    return file.isOutdated
+  }
   const isUnread = version !== file.version || !file.picture
   if (isUnread) {
     const picture = await contentsOf($, file, version)
@@ -499,10 +546,34 @@ async function followMention($: EngineInterface, file: Mentioned): Promise<boole
     file.version = version
     file.picture = picture
   }
-  const isWritten = Math.abs((await $.clock.now()) - stat.mtimeMs) >= WRITING_MS
-  file.isSettled = file.picture ? isWritten : file.failures > MAX_RETRIES
+  file.checked = version
+  file.isSettled = file.picture ? isWhole : file.failures > MAX_RETRIES
 
   return isUnread
+}
+
+/** Whether the file was last changed long enough ago to be whole. */
+async function isWritten($: EngineInterface, stat: FsStat): Promise<boolean> {
+  return Math.abs((await $.clock.now()) - stat.mtimeMs) >= WRITING_MS
+}
+
+/** Draws the file as it is now in place of the picture the reply kept, which stays where that cannot be read. */
+async function refreshMention($: EngineInterface, file: Mentioned): Promise<void> {
+  try {
+    const stat = await $.fs.stat(file.path)
+    const version = `${stat.mtimeMs}-${stat.size}`
+    const picture = await contentsOf($, file, version)
+    if (picture === null) {
+      throw new Error(`${file.path} could not be read`)
+    }
+    // One still being written is followed on by the next look.
+    const isSettled = await isWritten($, stat)
+    Object.assign(file, { version, picture, checked: version, failures: 0, isSettled, isOutdated: false })
+    releaseOldest()
+    $.ui.invalidate('ui.render')
+  } catch (error) {
+    $.ui.log(`term-images: could not refresh the picture: ${briefly(error)}`)
+  }
 }
 
 /** The file's picture at that version: another reply's, or read once for all that ask. */
@@ -621,6 +692,7 @@ async function withPictures(
         canExpand: canGrow && !isRowExpanded && isClickable,
         isPressed,
         canOpen: isClickable || one.path !== undefined,
+        canRefresh: isClickable,
         columns: png === null || png === undefined ? size.columns : fit(png, size.columns, size.rows).columns,
       })
 
@@ -632,7 +704,7 @@ async function withPictures(
               key={`caption:${one.id}`}
               dimColor
               text={text}
-              pressableLinks={[links.expand, links.open]}
+              pressableLinks={[links.expand, links.open, links.refresh]}
               onLinkPress={link => pressCaption($, one, links, link.href)}
             />
           ) : null}
@@ -652,19 +724,21 @@ async function withPictures(
   )
 }
 
-type CaptionLinks = { expand: string; open: string }
+type CaptionLinks = { expand: string; open: string; refresh: string }
 
 /**
  * A picture's caption: one link opening it, its file's name (cut to the
  * picture's width) with the open icon, then the expand icon: `cat.png ↗ ↕`.
  * A picture with no file has its label in the name's place (a paste's
  * `Image #2 ↗ ↕`), or the icons alone. With icons none, words, and
- * the name alone opens it: `cat.png · expand`, or `open · expand`.
+ * the name alone opens it: `cat.png · expand`, or `open · expand`. Last, where
+ * the file has changed since, the refresh icon: `cat.png ↗ ↕ ↻`, or with no
+ * clicks to press it, a mark: `cat.png ↗ ≠`.
  */
 function captionText(
   one: Found,
   links: CaptionLinks,
-  how: { canExpand: boolean; isPressed: boolean; canOpen: boolean; columns: number },
+  how: { canExpand: boolean; isPressed: boolean; canOpen: boolean; canRefresh: boolean; columns: number },
 ): string {
   const labels = LABELS[config.icons]
   const separator = config.icons === 'none' ? ' · ' : ' '
@@ -672,12 +746,19 @@ function captionText(
   // An icon may take two columns where its font draws it wide.
   const labelWidth = (label: string): number => (config.icons === 'none' ? textWidth(label) : 2)
   const expandWidth = how.canExpand ? separator.length + labelWidth(expand) : 0
+  const refresh = one.refresh === undefined ? undefined : how.canRefresh ? labels.refresh : labels.outdated
+  const refreshWidth = refresh === undefined ? 0 : separator.length + labelWidth(refresh)
+  const openWidth = config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)
   const name =
-    one.path === undefined ? one.label : shortened(fileName(one.path), Math.max(MIN_NAME_COLUMNS, how.columns - (config.icons === 'none' ? 0 : 1 + labelWidth(labels.open)) - expandWidth))
+    one.path === undefined ? one.label : shortened(fileName(one.path), Math.max(MIN_NAME_COLUMNS, how.columns - openWidth - expandWidth - refreshWidth))
   // Words need no "open" beside a name: the name is the link. An icon marks it as one.
   const open = name === undefined ? labels.open : config.icons === 'none' ? escapeMarkdown(name) : `${escapeMarkdown(name)} ${labels.open}`
 
-  return [...(how.canOpen ? [`[${open}](${links.open})`] : []), ...(how.canExpand ? [`[${expand}](${links.expand})`] : [])].join(separator)
+  return [
+    ...(how.canOpen ? [`[${open}](${links.open})`] : []),
+    ...(how.canExpand ? [`[${expand}](${links.expand})`] : []),
+    ...(refresh === undefined ? [] : [how.canRefresh ? `[${refresh}](${links.refresh})` : refresh]),
+  ].join(separator)
 }
 
 /** The text with what markdown reads as markup (`_`, `*`, brackets) escaped. */
@@ -711,6 +792,7 @@ function captionLinks(one: Found): CaptionLinks {
   return {
     expand: `#term-images-expand-${id}`,
     open: one.path === undefined ? `#term-images-open-${id}` : fileUrl(one.path),
+    refresh: `#term-images-refresh-${id}`,
   }
 }
 
@@ -726,6 +808,8 @@ async function pressCaption($: EngineInterface, one: Found, links: CaptionLinks,
     await update($, expandedIds, list => (list.includes(one.id) ? list.filter(id => id !== one.id) : [...list, one.id]))
   } else if (href === links.open) {
     await openPicture($, one)
+  } else if (href === links.refresh) {
+    await one.refresh?.()
   }
 }
 
