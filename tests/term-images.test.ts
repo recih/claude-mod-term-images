@@ -484,7 +484,7 @@ describe('image files named in replies', () => {
   const LONG_AGO = -1_000_000
 
   /** The session runs in /work; these files are on disk. Answers how to write one, changed at a given time, or delete it. */
-  function disk(on: On, initial: Record<string, Uint8Array>): (path: string, bytes: Uint8Array | undefined, mtimeMs?: number) => void {
+  function disk(on: On, initial: Record<string, Uint8Array>, reads: string[] = []): (path: string, bytes: Uint8Array | undefined, mtimeMs?: number) => void {
     const files: Record<string, Uint8Array | undefined> = { ...initial }
     const times: Record<string, number> = {}
     on('session.cwd', () => ({ value: '/work' }))
@@ -497,6 +497,7 @@ describe('image files named in replies', () => {
         : { value: { kind: 'file', size: bytes.length, mtimeMs: times[posix(e.path)] ?? LONG_AGO, isLink: false } }
     })
     on('fs.read', ($, e) => {
+      reads.push(posix(e.path))
       const bytes = fileAt(e.path)
       return bytes === undefined ? { deny: 'ENOENT' } : { value: { base64: toBase64(bytes) } }
     })
@@ -661,15 +662,18 @@ describe('image files named in replies', () => {
   test('a reply keeps its picture drawn again under a derived id, after many other files', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
     const clock = mock.clock(on)
-    const names = Array.from({ length: 200 }, (_, i) => `p${i}.png`)
-    const write = disk(on, { '/work/cat.png': pngHead(200, 100), ...Object.fromEntries(names.map(name => [`/work/${name}`, WIDE])) })
+    const reads: string[] = []
+    const names = Array.from({ length: 140 }, (_, i) => `p${i}.png`)
+    const write = disk(on, { '/work/cat.png': pngHead(200, 100), ...Object.fromEntries(names.map(name => [`/work/${name}`, WIDE])) }, reads)
     const live = await $.ui.mount(reply('cat.png', {}, '1e1309e3-cd97-4d7f-88f7-36253fcd8814'))
     await settle(clock)
     await live.unmount()
     write('/work/cat.png', pngHead(100, 200))
+    // Taken down before its files are read: each one read would draw it all again.
     const many = await $.ui.mount(reply(names.join(' '), {}, 'reply-2'))
-    await settle(clock)
     await many.unmount()
+    await settle(clock)
+    expect(reads).toHaveLength(1 + names.length)
 
     const again = await $.ui.mount(reply('cat.png', {}, '1e1309e3-cd97-4d7f-88f7-000000000000'))
     await settle(clock)
