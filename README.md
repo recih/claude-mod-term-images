@@ -109,7 +109,7 @@ The `/term-images` command switches the mode for the current session:
 
 ### Image files named in replies
 
-A path in a reply ending in `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` (bare, in backticks for one with spaces, a markdown link's target or a `file://` URL) is looked for on disk, from the session's folder when it is relative, and the files found are drawn under the reply, at most six; the rest are counted. A file over 4 MiB is shrunk to 800 px first (with `sips` or ImageMagick), so expanded it is less sharp. A file a command writes a moment after the reply is looked for again a few times. Turn it off with the `assistantImages` setting.
+A path in a reply ending in `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` (bare, in backticks for one with spaces, a markdown link's target or a `file://` URL) is looked for on disk, from the session's folder when it is relative, and the files found are drawn under the reply, at most six; the rest are counted. A file over 4 MiB is shrunk to 800 px first (with `sips` or ImageMagick), so expanded it is less sharp. Each reply keeps the picture the file had when the reply was first drawn: when the file is written again at the same path, later replies show the new picture and earlier ones keep theirs. That lasts as long as the Claude Code process: in a resumed session, earlier replies show the file as it is now. A file written after the reply appears once it is there. Turn it off with the `assistantImages` setting.
 
 ### Expand and open
 

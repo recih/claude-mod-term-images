@@ -10,7 +10,20 @@ import type { Box, Size } from './pixels'
 type Mode = 'image' | 'blocks' | 'off'
 /** A picture to draw, by a stable id; `path` the file it came from, when one is known. */
 /** `label` names a picture with no file in its caption: a paste's `Image #N`. */
-type Found = { id: string; picture: TermImagesPicture; path?: string; label?: string }
+/** `version` tells apart the contents a file has had, so each is converted anew. */
+type Found = { id: string; picture: TermImagesPicture; path?: string; label?: string; version?: string }
+/**
+ * A file one reply names, with the picture that reply draws: undefined until
+ * looked for, null where there is none. Once `isSettled`, it is looked at no more.
+ */
+type Mentioned = {
+  path: string
+  format: TermImagesFormat
+  version: string | undefined
+  picture: TermImagesPicture | null | undefined
+  failures: number
+  isSettled: boolean
+}
 type Png = Size & { data: string }
 type Icons = 'unicode' | 'nerd-font' | 'none'
 type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons; assistantImages: boolean }
@@ -89,6 +102,12 @@ base64 < "$d/out" | tr -d '\\n'`
 
 /** How often the prompt box is read for `[Image #N]` tags: a paste raises no `prompt.edit`. */
 const DRAFT_POLL_MS = 200
+/** How often a file a reply names is looked for while it is missing, or still being written. */
+const MENTION_POLL_MS = 1_000
+/** A file changed less than this ago may still be being written. */
+const WRITING_MS = 1_000
+/** What the pictures replies keep may take in memory, in base64 characters. */
+const MENTIONED_CHARACTERS = 128 * 1024 * 1024
 /** Polls a tag's file is looked for (it lands a moment after the tag) before its tile says so. */
 const DRAFT_LOOKS = 25
 const FORMATS: readonly TermImagesFormat[] = ['png', 'jpg', 'gif', 'webp']
@@ -128,6 +147,14 @@ const failures = new Map<string, string>()
 const traced = new Set<string>()
 const probed = new Set<string>()
 let isCheckingDraft = false
+let isCheckingMentions = false
+/**
+ * The files replies name, by reply and path. Apart from `madeValues`, which
+ * forgets its oldest: a reply's picture read again would be the file's newer one.
+ */
+const mentioned = new Map<string, Mentioned>()
+/** The named files being read now, by path and version. */
+const beingRead = new Map<string, Promise<TermImagesPicture | null>>()
 /** Where Claude Code caches this session's pasted images, once found. */
 let imagesAt: { session: string; dir: string } | undefined
 /** The tags last put in `drafts`, so an unchanged draft writes nothing. */
@@ -156,6 +183,7 @@ export const register: Register = (on, options) => {
       description: 'Inline images in the transcript: on, off, image, blocks, auto, status',
     })
     $.clock.every(DRAFT_POLL_MS, () => void checkDraft($))
+    $.clock.every(MENTION_POLL_MS, () => void checkMentions($))
 
     return next(e)
   })
@@ -358,13 +386,13 @@ export const register: Register = (on, options) => {
     if (mode === 'off') {
       return next(e)
     }
-    const files = await mentionedFiles($, mentions)
+    const files = await mentionedFiles($, e.requestId, mentions)
     // A file not there (yet, or at all) takes no place; one still being read keeps its turn.
     const there = files.filter(one => one.picture !== null)
     const shown = there.slice(0, MAX_MENTIONED)
     const more = there.length - shown.length
-    const found = shown.flatMap(({ path, picture }) =>
-      picture === null || picture === undefined ? [] : [{ id: `${e.requestId}@${path}`, picture, path }],
+    const found = shown.flatMap(({ path, picture, version }) =>
+      picture === null || picture === undefined ? [] : [{ id: `${e.requestId}@${path}`, picture, path, version }],
     )
     const reading = files.filter(one => one.picture === undefined).length
     traceOnce($, `AssistantMessage ${e.requestId}: ${mentions.length} image path(s), ${there.length - reading} on disk, ${reading} being looked for`)
@@ -390,13 +418,15 @@ export const register: Register = (on, options) => {
 }
 
 /**
- * The files a reply names, resolved from the session's folder, each with its
- * bytes: null where there is no such file, undefined while it is read.
+ * The files the reply `site` names, resolved from the session's folder, each
+ * with the picture it had when the reply was first drawn: a file written again
+ * later shows its new picture in the replies after that, not in this one.
  */
 async function mentionedFiles(
   $: EngineInterface,
+  site: string,
   mentions: readonly Mention[],
-): Promise<{ path: string; picture: TermImagesPicture | null | undefined }[]> {
+): Promise<Mentioned[]> {
   const [cwd, home, info] = await Promise.all([
     $.session.cwd(),
     $.env.get('HOME').then(async value => value ?? (await $.env.get('USERPROFILE'))),
@@ -411,18 +441,107 @@ async function mentionedFiles(
       return []
     }
     seen.add(resolved)
-    // A missing file is looked for again a while later: a reply often names a
-    // file a moment before a command writes it.
-    const picture = made($, `mention:${resolved}`, () => readMentioned($, resolved, format), value => value === null)
+    const key = `${rowKey(site)}@${resolved}`
+    let file = mentioned.get(key)
+    if (file === undefined) {
+      file = { path: resolved, format, version: undefined, picture: undefined, failures: 0, isSettled: false }
+      mentioned.set(key, file)
+      const added = file
+      // From a timer, as `made` does: a dropped drawing aborts what it started.
+      $.clock.after(0, () => void followMentions($, [added]))
+    }
 
-    return [{ path: resolved, picture }]
+    return [file]
   })
 }
 
-async function readMentioned($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
-  if (!(await $.fs.exists(path).catch(() => false))) {
-    return null
+/** Looks again for the named files that are missing, or were still being written. */
+async function checkMentions($: EngineInterface): Promise<void> {
+  if (isCheckingMentions) {
+    return
   }
+  isCheckingMentions = true
+  try {
+    await followMentions($, [...mentioned.values()].filter(file => !file.isSettled))
+  } finally {
+    isCheckingMentions = false
+  }
+}
+
+async function followMentions($: EngineInterface, files: readonly Mentioned[]): Promise<void> {
+  try {
+    const changed = await Promise.all(files.map(file => followMention($, file)))
+    if (changed.includes(true)) {
+      releaseOldest()
+      $.ui.invalidate('ui.render')
+    }
+  } catch (error) {
+    trace($, `mentions: ${String(error)}`)
+  }
+}
+
+/** Looks at a named file, and settles its picture once it has one; answers whether that changed. */
+async function followMention($: EngineInterface, file: Mentioned): Promise<boolean> {
+  const stat = await $.fs.stat(file.path).catch(() => undefined)
+  if (stat === undefined) {
+    const isFirstLook = file.picture === undefined
+    file.picture ??= null
+    // Deleted since it was read: its picture stays.
+    file.isSettled = file.picture !== null
+
+    return isFirstLook
+  }
+  const version = `${stat.mtimeMs}-${stat.size}`
+  const isUnread = version !== file.version || !file.picture
+  if (isUnread) {
+    const picture = await contentsOf($, file, version)
+    file.failures = picture === null ? file.failures + 1 : 0
+    file.version = version
+    file.picture = picture
+  }
+  const isWritten = Math.abs((await $.clock.now()) - stat.mtimeMs) >= WRITING_MS
+  file.isSettled = file.picture ? isWritten : file.failures > MAX_RETRIES
+
+  return isUnread
+}
+
+/** The file's picture at that version: another reply's, or read once for all that ask. */
+function contentsOf($: EngineInterface, { path, format }: Mentioned, version: string): Promise<TermImagesPicture | null> {
+  for (const other of mentioned.values()) {
+    if (other.path === path && other.version === version && other.picture) {
+      return Promise.resolve(other.picture)
+    }
+  }
+  const key = `${path}@${version}`
+  const held = beingRead.get(key)
+  if (held !== undefined) {
+    return held
+  }
+  const bytes = readMentioned($, path, format).finally(() => beingRead.delete(key))
+  beingRead.set(key, bytes)
+
+  return bytes
+}
+
+/** Lets go of the oldest replies' pictures past MENTIONED_CHARACTERS: those replies draw none. */
+function releaseOldest(): void {
+  const kept = new Set<TermImagesPicture>()
+  let characters = 0
+  for (const file of [...mentioned.values()].reverse()) {
+    if (!file.picture || kept.has(file.picture)) {
+      continue
+    }
+    if (characters + file.picture.data.length > MENTIONED_CHARACTERS) {
+      file.picture = null
+      file.isSettled = true
+      continue
+    }
+    characters += file.picture.data.length
+    kept.add(file.picture)
+  }
+}
+
+async function readMentioned($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
   const data = await $.fs.read(path, { as: 'bytes' }).then(
     ({ base64 }) => base64,
     (error: unknown) => {
@@ -487,11 +606,12 @@ async function withPictures(
     found.map(async one => {
       const isPressed = expanded.includes(one.id)
       const size = isRowExpanded || isPressed ? large : small
-      const picture = await drawPicture($, ui, site, one.id, one.picture, mode, size.columns, size.rows, viewport, found.length)
+      const contentId = one.version === undefined ? one.id : `${one.path}@${one.version}`
+      const picture = await drawPicture($, ui, site, one.id, contentId, one.picture, mode, size.columns, size.rows, viewport, found.length)
       const links = captionLinks(one)
       // A picture already drawn at its own size draws no larger: nothing to expand.
       // Its size is known once converted; the redraw after adds the link.
-      const png = normalized($, one.id, one.picture)
+      const png = normalized($, contentId, one.picture)
       const canGrow = png !== null && png !== undefined && !isSameBox(fit(png, small.columns, small.rows), fit(png, large.columns, large.rows))
       // Outside fullscreen the terminal reports no clicks: only a link to a file
       // stays, which a ctrl+click lets the terminal open itself.
@@ -656,11 +776,13 @@ async function savedCopy($: EngineInterface, one: Found): Promise<string> {
   return path
 }
 
+/** `id` is the picture's place in the row; `contentId` what its conversions are kept under. */
 async function drawPicture(
   $: EngineInterface,
   ui: Elements['terminal'],
   site: string,
   id: string,
+  contentId: string,
   picture: TermImagesPicture,
   mode: 'image' | 'blocks',
   maxColumns: number,
@@ -669,12 +791,12 @@ async function drawPicture(
   share: number,
 ): Promise<RenderElement> {
   const { Box: Frame, Image, Raster, Text } = ui
-  const png = normalized($, id, picture)
+  const png = normalized($, contentId, picture)
   if (png === undefined) {
     return <Text key={id} dimColor>[{picture.mediaType}: …]</Text>
   }
   if (png === null) {
-    const why = failures.get(id)
+    const why = failures.get(contentId)
     return <Text key={id} dimColor>[{picture.mediaType}: could not be drawn{why === undefined ? '' : `: ${why}`}]</Text>
   }
   const box = fit(png, maxColumns, maxRows)
@@ -688,7 +810,7 @@ async function drawPicture(
   if (mode === 'image') {
     // `share` pictures split the drawing's Image budget.
     const budget = Math.floor((TREE_IMAGE_BYTES * 0.9) / Math.max(1, share))
-    const shown = scaled($, id, png, box, budget)
+    const shown = scaled($, contentId, png, box, budget)
     if (shown === undefined) {
       return waiting
     }
@@ -698,7 +820,7 @@ async function drawPicture(
     probe($, site, id, { png: shown.data }, box, viewport)
     return <Image key={id} source={{ png: shown.data }} columns={box.columns} rows={box.rows} alt={alt} />
   }
-  const cells = rasterCells($, id, png, box)
+  const cells = rasterCells($, contentId, png, box)
   if (cells === undefined) {
     return waiting
   }
@@ -858,7 +980,9 @@ async function draftPicture(
     return blank
   }
 
-  return drawPicture($, ui, site, `draft:${one.path}`, picture, mode, box.columns, box.rows, viewport, share)
+  const id = `draft:${one.path}`
+
+  return drawPicture($, ui, site, id, id, picture, mode, box.columns, box.rows, viewport, share)
 }
 
 function fileBytes($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {

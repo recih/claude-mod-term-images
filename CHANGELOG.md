@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- An image file written again at the same path still showed its first picture in the replies that named it afterwards. Each reply now draws the file as it was when the reply was first drawn: later replies show the new picture, earlier ones keep theirs. A file written after the reply is drawn however late it comes, and a deleted one keeps its picture.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

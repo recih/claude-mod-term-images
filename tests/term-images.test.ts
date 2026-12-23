@@ -480,25 +480,47 @@ describe('expand and open', () => {
 describe('image files named in replies', () => {
   const posix = (path: string): string => path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
   const WIDE = pngHead(600, 300)
+  /** A file last changed then is not being written now. */
+  const LONG_AGO = -1_000_000
 
-  /** The session runs in /work; these files are on disk. */
-  function disk(on: On, files: Record<string, Uint8Array>): void {
+  /** The session runs in /work; these files are on disk. Answers how to write one, changed at a given time, or delete it. */
+  function disk(on: On, initial: Record<string, Uint8Array>): (path: string, bytes: Uint8Array | undefined, mtimeMs?: number) => void {
+    const files: Record<string, Uint8Array | undefined> = { ...initial }
+    const times: Record<string, number> = {}
     on('session.cwd', () => ({ value: '/work' }))
     on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
     const fileAt = (path: string): Uint8Array | undefined => files[posix(path)]
-    on('fs.exists', ($, e) => ({ value: fileAt(e.path) !== undefined }))
+    on('fs.stat', ($, e) => {
+      const bytes = fileAt(e.path)
+      return bytes === undefined
+        ? { deny: 'ENOENT' }
+        : { value: { kind: 'file', size: bytes.length, mtimeMs: times[posix(e.path)] ?? LONG_AGO, isLink: false } }
+    })
     on('fs.read', ($, e) => {
       const bytes = fileAt(e.path)
       return bytes === undefined ? { deny: 'ENOENT' } : { value: { base64: toBase64(bytes) } }
     })
+
+    return (path, bytes, mtimeMs = LONG_AGO + 1) => {
+      files[path] = bytes
+      times[path] = mtimeMs
+    }
   }
 
-  function reply(text: string, extra: { isSummary?: true } = {}) {
+  /** Starts the session, whose timers look for the named files again. */
+  async function start($: Parameters<NonNullable<Parameters<typeof test>[2]>>[0], on: On): Promise<void> {
+    on('command.register', () => ({ value: { command: 'term-images' } }))
+    on('session.start', () => ({ cwd: '/work' }))
+    on('prompt.read', () => ({ value: { text: '', cursor: 0 } }))
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  }
+
+  function reply(text: string, extra: { isSummary?: true } = {}, requestId = 'reply-1') {
     return {
       plugin: 'term-images',
       surface: 'terminal',
       component: 'AssistantMessage',
-      requestId: 'reply-1',
+      requestId,
       props: { text, isFirstOfReply: true, ...extra },
       viewport: VIEWPORT,
     } as const
@@ -575,7 +597,9 @@ describe('image files named in replies', () => {
     engine(on)
     const clock = mock.clock(on)
     on('session.cwd', () => ({ value: '/work' }))
-    on('fs.exists', ($, e) => ({ value: posix(e.path) === '/work/big.png' }))
+    on('fs.stat', ($, e) =>
+      posix(e.path) === '/work/big.png' ? { value: { kind: 'file', size: 5_000_000, mtimeMs: LONG_AGO, isLink: false } } : { deny: 'ENOENT' },
+    )
     on('fs.read', () => ({ deny: 'over 4 MiB' }))
     on('env.get', () => ({ value: undefined }))
     const runs: string[][] = []
@@ -587,6 +611,113 @@ describe('image files named in replies', () => {
     await settle(clock)
     expect(await ui.find({ type: 'Image', key: 'reply-1@/work/big.png' })).toBeDefined()
     expect(runs.map(argv => argv.slice(-2))).toEqual([['/work/big.png', '800']])
+    await ui.unmount()
+  })
+
+  test('a file written again shows in later replies; the earlier one keeps its picture', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    // The same size in bytes: only the time tells them apart.
+    const write = disk(on, { '/work/cat.png': pngHead(200, 100) })
+    await start($, on)
+    const first = await $.ui.mount(reply('cat.png'))
+    await settle(clock)
+    write('/work/cat.png', pngHead(100, 200))
+    await clock.advance(3_000)
+    const second = await $.ui.mount(reply('cat.png', {}, 'reply-2'))
+    await settle(clock)
+    expect((await first.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(200, 100)) })
+    expect((await second.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(100, 200)) })
+    await first.unmount()
+    await second.unmount()
+  })
+
+  test('a file written again is converted again, not drawn from the old conversion', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const before = jpegHead(200, 100)
+    const write = disk(on, { '/work/cat.jpg': before })
+    on('process.run', ($, e) => ({
+      value: {
+        exitCode: 0,
+        stdout: toBase64(e.init?.stdin === toBase64(before) ? pngHead(200, 100) : pngHead(100, 200)),
+        stderr: '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
+    }))
+    await start($, on)
+    const first = await $.ui.mount(reply('cat.jpg'))
+    await settle(clock)
+    write('/work/cat.jpg', jpegHead(100, 200))
+    const second = await $.ui.mount(reply('cat.jpg', {}, 'reply-2'))
+    await settle(clock)
+    expect((await first.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(200, 100)) })
+    expect((await second.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(100, 200)) })
+    await first.unmount()
+    await second.unmount()
+  })
+
+  test('a reply keeps its picture drawn again under a derived id, after many other files', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const names = Array.from({ length: 200 }, (_, i) => `p${i}.png`)
+    const write = disk(on, { '/work/cat.png': pngHead(200, 100), ...Object.fromEntries(names.map(name => [`/work/${name}`, WIDE])) })
+    const live = await $.ui.mount(reply('cat.png', {}, '1e1309e3-cd97-4d7f-88f7-36253fcd8814'))
+    await settle(clock)
+    await live.unmount()
+    write('/work/cat.png', pngHead(100, 200))
+    const many = await $.ui.mount(reply(names.join(' '), {}, 'reply-2'))
+    await settle(clock)
+    await many.unmount()
+
+    const again = await $.ui.mount(reply('cat.png', {}, '1e1309e3-cd97-4d7f-88f7-000000000000'))
+    await settle(clock)
+    expect((await again.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(200, 100)) })
+    await again.unmount()
+  })
+
+  test('a file still being written is followed until it is whole, then kept', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const write = disk(on, {})
+    await start($, on)
+    const now = clock.now()
+    write('/work/cat.png', pngHead(200, 100), now)
+    const ui = await $.ui.mount(reply('cat.png'))
+    await settle(clock)
+    write('/work/cat.png', pngHead(100, 200), now + 500)
+    await clock.advance(1_000)
+    await settle(clock)
+    expect((await ui.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(100, 200)) })
+
+    await clock.advance(2_000)
+    write('/work/cat.png', pngHead(300, 300), now + 3_000)
+    await clock.advance(2_000)
+    await settle(clock)
+    expect((await ui.find({ type: 'Image' }))?.props.source).toEqual({ png: toBase64(pngHead(100, 200)) })
+    await ui.unmount()
+  })
+
+  test('a file written long after the reply is drawn, and stays once deleted', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const write = disk(on, {})
+    await start($, on)
+    const ui = await $.ui.mount(reply('cat.png'))
+    await settle(clock)
+    await clock.advance(60_000)
+    expect(await ui.find({ type: 'Image' })).toBeUndefined()
+
+    write('/work/cat.png', pngHead(200, 100))
+    await clock.advance(1_000)
+    await settle(clock)
+    expect(await ui.find({ type: 'Image' })).toBeDefined()
+
+    write('/work/cat.png', undefined)
+    await clock.advance(1_000)
+    await settle(clock)
+    expect(await ui.find({ type: 'Image' })).toBeDefined()
     await ui.unmount()
   })
 
