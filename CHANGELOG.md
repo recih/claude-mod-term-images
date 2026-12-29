@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- A session with many pictures was slow, scrolling above all. Past 128 converted pictures the oldest were forgotten, and scrolling converted them again, each in a shell of its own; now they are kept up to 1 GiB, the longest unused going first. A picture that was converted, or whose file changed, drew every row of the transcript again; now it draws its own row alone. At most four conversions run at once, those of the rows on screen first, where opening a long session started them all together.
+- A `Read` group growing call by call converted its pictures again for each one that joined, as their share of what one drawing may carry shrank. A copy already made is now drawn while it fits.
+- Pictures Claude Code hands over without their bytes, seen in a long session's ctrl+o transcript, showed "could not be drawn: ... no decode delegate". They are now looked up in the session's transcript; one that is not there says "its data is no image" and is not tried again. The debug log (`claude --debug`) has what came in the bytes' place.
+- Pictures sharing one row were shrunk further than needed: what a drawing may carry, 2 MiB of decoded bytes, was counted in base64 characters. Each now has a third more.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
