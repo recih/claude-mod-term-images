@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
 ### Fixed
 
 - A session with many pictures was slow, scrolling above all. Past 128 converted pictures the oldest were forgotten, and scrolling converted them again, each in a shell of its own; now they are kept up to 1 GiB, the longest unused going first. A picture that was converted, or whose file changed, drew every row of the transcript again; now it draws its own row alone. At most four conversions run at once, those of the rows on screen first, where opening a long session started them all together.
