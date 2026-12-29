@@ -140,8 +140,8 @@ describe('drawing', () => {
   test('pictures in one drawing are shrunk to share its Image budget', { options: { mode: 'image' } }, async ($, on) => {
     engine(on)
     const clock = mock.clock(on)
-    // Two pictures of 1.2M characters each: over 2 MiB together; sips shrinks them.
-    const big = { type: 'image', file: { base64: PNG_1 + 'A'.repeat(1_200_000), type: 'image/png' } }
+    // Two pictures of 1.4M characters each: over 2 MiB together once decoded; sips shrinks them.
+    const big = { type: 'image', file: { base64: PNG_1 + 'A'.repeat(1_400_000), type: 'image/png' } }
     on('process.run', () => ({ value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
     const call = { tool: 'Read', input: {}, isRunning: false, isErrored: false, isInterrupted: false }
     const ui = await $.ui.mount({
@@ -156,6 +156,32 @@ describe('drawing', () => {
       const image = await ui.find({ type: 'Image', key })
       expect((image?.props.source as { png: string } | undefined)?.png).toBe(PNG_1)
     }
+    await ui.unmount()
+  })
+
+  test('pictures within 2 MiB together once decoded are drawn as they are', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    let runs = 0
+    on('process.run', () => {
+      runs += 1
+      return { value: { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+    // 2.4M characters of base64 are 1.8 MB of pictures.
+    const base64 = PNG_1.replace(/=+$/, '') + 'A'.repeat(1_200_000 - PNG_1.replace(/=+$/, '').length)
+    const call = { tool: 'Read', input: {}, isRunning: false, isErrored: false, isInterrupted: false, output: { type: 'image', file: { base64, type: 'image/png' } } }
+    const ui = await $.ui.mount({
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolGroup',
+      props: { calls: [{ ...call, tool_use_id: 'c' }, { ...call, tool_use_id: 'd' }], isActive: false, isExpanded: false },
+      viewport: VIEWPORT,
+    })
+    await settle(clock)
+    for (const key of ['c#0', 'd#0']) {
+      expect(((await ui.find({ type: 'Image', key }))?.props.source as { png: string } | undefined)?.png.length).toBe(1_200_000)
+    }
+    expect(runs).toBe(0)
     await ui.unmount()
   })
 
@@ -310,6 +336,157 @@ describe('drawing', () => {
       viewport: VIEWPORT,
     })
     expect(await ui.find({ type: 'Image' })).toBeUndefined()
+    await ui.unmount()
+  })
+})
+
+describe('many pictures', () => {
+  const OK = { exitCode: 0, stdout: PNG_1, stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+  const JPEG = { type: 'image', file: { base64: toBase64(jpegHead(200, 100)), type: 'image/jpeg' } }
+  const FULLSCREEN = { ...VIEWPORT, isFullscreen: true }
+
+  function group(requestId: string, ids: readonly string[], output: unknown = JPEG, onScreen?: { first: number; last: number; of: number } | null) {
+    const call = { tool: 'Read', input: {}, isRunning: false, isErrored: false, isInterrupted: false, output }
+    return {
+      plugin: 'term-images',
+      surface: 'terminal',
+      component: 'ToolGroup',
+      requestId,
+      props: { calls: ids.map(id => ({ ...call, tool_use_id: id })), isActive: false, isExpanded: false, ...(onScreen === undefined ? {} : { onScreen }) },
+      viewport: FULLSCREEN,
+    } as const
+  }
+
+  const idsOf = (name: string, count: number): string[] => Array.from({ length: count }, (_, i) => `${name}${i}`)
+
+  test('a picture scrolled back to is not converted again, however many came after', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    let runs = 0
+    on('process.run', () => {
+      runs += 1
+      return { value: OK }
+    })
+    for (let i = 0; i < 10; i += 1) {
+      const ui = await $.ui.mount(group(`g${i}`, idsOf(`g${i}-`, 15)))
+      await settle(clock)
+      await ui.unmount()
+    }
+    expect(runs).toBe(150)
+
+    const first = await $.ui.mount(group('g0', idsOf('g0-', 15)))
+    await settle(clock)
+    expect(await first.find({ type: 'Image', key: 'g0-0#0' })).toBeDefined()
+    expect(runs).toBe(150)
+    await first.unmount()
+  })
+
+  test('a converted picture draws its own row again, not the others', { options: { mode: 'image' } }, async ($, on) => {
+    const drawn: string[] = []
+    on('ui.render', ($, e) => {
+      drawn.push(e.requestId)
+      return $.ui.resolve(e).Text({ children: 'the engine row' })
+    })
+    const clock = mock.clock(on)
+    on('process.run', () => ({ value: OK }))
+    const still = await $.ui.mount(group('still', ['s0'], READ_RESULT))
+    await settle(clock)
+    drawn.length = 0
+
+    const converting = await $.ui.mount(group('converting', idsOf('c', 3)))
+    await settle(clock)
+    expect(await converting.find({ type: 'Image', key: 'c2#0' })).toBeDefined()
+    expect(drawn).toContain('converting')
+    expect(drawn).not.toContain('still')
+    await still.unmount()
+    await converting.unmount()
+  })
+
+  test('few conversions run at once, and those of rows on screen go first', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const running: { stdin: string | undefined; end: () => void }[] = []
+    on('process.run', async ($, e) => {
+      await new Promise<void>(end => running.push({ stdin: e.init?.stdin, end }))
+      return { value: OK }
+    })
+    const seen = { type: 'image', file: { base64: toBase64(jpegHead(300, 100)), type: 'image/jpeg' } }
+    const above = await $.ui.mount(group('above', idsOf('a', 6), JPEG, null))
+    const shown = await $.ui.mount(group('shown', idsOf('b', 6), seen, { first: 0, last: 9, of: 10 }))
+    await clock.advance(0)
+    // Two for the row off screen, asked for first, and two more for the one on screen alone.
+    const inputs = () => running.map(one => (one.stdin === seen.file.base64 ? 'seen' : 'unseen'))
+    expect(running.length).toBe(4)
+    expect(inputs().filter(one => one === 'seen').length).toBeGreaterThanOrEqual(2)
+
+    running[0]?.end()
+    running[1]?.end()
+    await settle(clock)
+    expect(running.length).toBe(6)
+    expect(inputs().slice(4)).toEqual(['seen', 'seen'])
+
+    for (let i = 0; i < 12; i += 1) {
+      running[i]?.end()
+      await settle(clock)
+    }
+    expect(await above.find({ type: 'Image', key: 'a5#0' })).toBeDefined()
+    expect(await shown.find({ type: 'Image', key: 'b5#0' })).toBeDefined()
+    await above.unmount()
+    await shown.unmount()
+  })
+
+  test('a group growing call by call does not have its pictures made again for each', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    let runs = 0
+    on('process.run', () => {
+      runs += 1
+      return { value: OK }
+    })
+    // Larger than its box needs, so each is shrunk once.
+    const wide = { type: 'image', file: { base64: toBase64(pngHead(2000, 500)), type: 'image/png' } }
+    for (let count = 1; count <= 9; count += 1) {
+      const ui = await $.ui.mount(group('growing', idsOf('w', count), wide))
+      await settle(clock)
+      expect(await ui.find({ type: 'Image', key: `w${count - 1}#0` })).toBeDefined()
+      await ui.unmount()
+    }
+    expect(runs).toBe(9)
+  })
+
+  test('a result that comes without its image\'s bytes is drawn from the transcript', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    const row = JSON.stringify({ uuid: 'u1', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_gone', content: [] }] }, toolUseResult: READ_RESULT })
+    const asked: string[][] = []
+    on('session.id', () => ({ value: 'sess-1' }))
+    on('process.run', ($, e) => {
+      asked.push(e.argv.slice(4))
+      return { value: { ...OK, stdout: `${row}\n` } }
+    })
+    const ui = await $.ui.mount(group('gone', ['toolu_gone'], { type: 'image', file: { base64: '', type: 'image/png' } }))
+    await settle(clock)
+    expect((await ui.find({ type: 'Image', key: 'toolu_gone#0' }))?.props.source).toEqual({ png: PNG_1 })
+    expect(asked).toEqual([['toolu_gone', 'sess-1', 'tool_use_id']])
+    await ui.unmount()
+  })
+
+  test('one the transcript does not have either says so, and is not tried again', { options: { mode: 'image' } }, async ($, on) => {
+    engine(on)
+    const clock = mock.clock(on)
+    let runs = 0
+    on('session.id', () => ({ value: 'sess-1' }))
+    on('process.run', () => {
+      runs += 1
+      return { value: { ...OK, exitCode: 1, stdout: '', stderr: 'magick: no decode delegate' } }
+    })
+    const ui = await $.ui.mount(group('lost', ['toolu_lost'], { type: 'image', file: { base64: 'AAAA', type: 'image/png' } }))
+    await settle(clock)
+    expect(await ui.find({ type: 'Text', text: /could not be drawn: its data is no image/ })).toBeDefined()
+    const before = runs
+    await clock.advance(20_000)
+    await settle(clock)
+    expect(runs).toBe(before)
     await ui.unmount()
   })
 })

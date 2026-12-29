@@ -4,7 +4,7 @@ import type { Elements, EngineInterface, FsStat, ImageSource, Register, RenderEl
 import type { TermImagesDraft, TermImagesFormat, TermImagesMode, TermImagesPicture } from '../types'
 import { fileName, imageMentions, resolveMention, shortened, textWidth } from './mentions'
 import type { Mention } from './mentions'
-import { decodedSize, fit, fitTiles, fromBase64, imageNumbers, imageSize, parseBmp, pngSize, toCells } from './pixels'
+import { decodedSize, fit, fitTiles, fromBase64, imageNumbers, imageSize, isImageData, parseBmp, pngSize, toCells } from './pixels'
 import type { Box, Size } from './pixels'
 
 type Mode = 'image' | 'blocks' | 'off'
@@ -20,6 +20,8 @@ type Found = { id: string; picture: TermImagesPicture; path?: string; label?: st
  * version last compared with it.
  */
 type Mentioned = {
+  /** The reply's row, as `rowKey` has it. */
+  site: string
   path: string
   format: TermImagesFormat
   version: string | undefined
@@ -30,6 +32,10 @@ type Mentioned = {
   isOutdated: boolean
 }
 type Png = Size & { data: string }
+/** The row a drawing is for, by its `requestId`, and whether the person sees it now. */
+type Place = { site: string; isOnScreen: boolean }
+/** A value `made` is asked for, until it is made: the rows to draw again with it. */
+type Work = { sites: Set<string>; isOnScreen: boolean; isRunning: boolean; run: () => Promise<void> }
 type Icons = 'unicode' | 'nerd-font' | 'none'
 type Config = { mode: TermImagesMode; maxRows: number; maxColumns: number; icons: Icons; assistantImages: boolean }
 
@@ -38,22 +44,32 @@ const imageless = atom({ plugin: 'term-images', key: 'imageless' } as const, nul
 const promptPictures = { plugin: 'term-images', key: 'prompt' } as const
 const fileless = atom({ plugin: 'term-images', key: 'fileless' } as const, null)
 const drafts = atom({ plugin: 'term-images', key: 'drafts' } as const, [])
+/** Counted up to draw one row again: `$.ui.invalidate` draws every row, each handed all its images anew. */
+const redraws = { plugin: 'term-images', key: 'redraws' } as const
 const expandedIds = atom({ plugin: 'term-images', key: 'expanded' } as const, [])
 
 /** What an `Image` source takes as bytes. */
 const MAX_PNG_BYTES = 2 * 1024 * 1024
-/** What one drawing may carry in Image sources, all of them together. */
+/** What one drawing may carry in Image sources, all of them together, once decoded. */
 const TREE_IMAGE_BYTES = 2 * 1024 * 1024
+/** The same in base64 characters, four for three bytes, with a tenth to spare. */
+const TREE_IMAGE_CHARACTERS = Math.floor((TREE_IMAGE_BYTES * 0.9 * 4) / 3)
 /** About what a terminal cell spans on a Retina screen: the pixels a box needs. */
 const CELL_PIXELS = { width: 20, height: 40 }
 /** How long a failed conversion is shown as failed before a drawing tries it again. */
 const RETRY_MS = 5_000
 /** How many times a failure is tried again. */
 const MAX_RETRIES = 3
-/** How many converted pictures stay in memory. */
+/** How many drafts' files stay in memory. */
 const CACHE_ENTRIES = 32
-/** How many results of background work stay in memory: a picture's PNG, its fitted copy, its cells. */
-const MADE_ENTRIES = CACHE_ENTRIES * 4
+/** What the results of background work (a picture's PNG, its fitted copy, its cells) may take in memory, in characters. */
+const MADE_CHARACTERS = 1024 * 1024 * 1024
+/** How many results are made at once, each in a shell of its own. */
+const MAX_RUNNING = 4
+/** How many may be running for one no one sees yet to be started: the rest is kept for the rows on screen. */
+const MAX_RUNNING_UNSEEN = 2
+/** What `made` keeps for a failure that trying again would not change. */
+const NEVER = 'never'
 /** How many of the image files a reply names are drawn under it; the rest are counted. */
 const MAX_MENTIONED = 6
 /**
@@ -127,12 +143,13 @@ const MEDIA_TYPES: Record<TermImagesFormat, string> = {
   webp: 'image/webp',
 }
 
-// The transcript lines that hold row $1 of session $2 (for a resumed session,
-// whose rows were loaded rather than appended).
+// The transcript lines of session $2 whose $3 (`uuid`, `tool_use_id`) starts
+// with $1: a resumed session's rows were loaded rather than appended, and a
+// long one's results may come without their images' bytes.
 const FIND_ROW = `c="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 if command -v cygpath >/dev/null 2>&1; then c=$(cygpath -u "$c"); fi
 for f in "$c"/projects/*/"$2".jsonl; do
-  [ -f "$f" ] && grep -F "\\"uuid\\":\\"$1" "$f" && exit 0
+  [ -f "$f" ] && grep -F "\\"$3\\":\\"$1" "$f" && exit 0
 done
 exit 1`
 
@@ -144,10 +161,12 @@ let shell: Promise<string> | undefined
 const heldPrompts = new Map<string, TermImagesPicture[]>()
 /** Calls whose result has been drawn as a ToolResult of its own, by tool_use_id. */
 const resultRows = new Set<string>()
-/** What `made` made, by key (`png:`, `fit:`, `cells:`, `row:`), oldest first. */
+/** What `made` made, by key (`png:`, `fit:`, `cells:`, `row:`), the longest unused first. */
 const madeValues = new Map<string, unknown>()
-/** The keys `made` is making now. */
-const making = new Set<string>()
+/** What `madeValues` takes in memory, in characters. */
+let madeCharacters = 0
+/** What `made` is making or is to make, by key. */
+const work = new Map<string, Work>()
 /** How often a key's failure has been tried again. */
 const retries = new Map<string, number>()
 /** Why a picture could not be converted, by its id. */
@@ -254,6 +273,7 @@ export const register: Register = (on, options) => {
     const ui = $.ui.resolve(e)
     const { Box, Text } = ui
     const engine = await next(e)
+    await followRedraws($, e.requestId)
     const boxes = fitTiles(list.map(one => one.size), e.props.maxRows, e.props.bodyColumns)
     const isFileless = (await read($, fileless)) !== null || !(await terminal($)).readsFiles
     // A file the terminal reads costs the drawing nothing; bytes share its budget.
@@ -261,7 +281,7 @@ export const register: Register = (on, options) => {
     const tiles = await Promise.all(
       list.map(async (one, i) => (
         <Box flexDirection="column" alignItems="center" borderStyle="round" borderDimColor>
-          {await draftPicture($, ui, e.requestId, one, boxes[i] ?? { columns: 4, rows: 1 }, mode, isFileless, share, e.viewport)}
+          {await draftPicture($, ui, { site: e.requestId, isOnScreen: true }, one, boxes[i] ?? { columns: 4, rows: 1 }, mode, isFileless, share, e.viewport)}
           <Text dimColor>#{one.n}</Text>
         </Box>
       )),
@@ -302,7 +322,8 @@ export const register: Register = (on, options) => {
     if (mode === 'off') {
       return next(e)
     }
-    const pictures = await promptImages($, e.requestId, e.props.text)
+    const at = placeOf(e)
+    const pictures = await promptImages($, at, e.props.text)
     traceOnce($, `UserMessage ${e.requestId}: ${pictures.length} image(s), expanded ${String(e.props.isExpanded)}`)
     if (pictures.length === 0) {
       return next(e)
@@ -315,7 +336,7 @@ export const register: Register = (on, options) => {
       label: numbers.length === pictures.length ? `Image #${numbers[i]}` : undefined,
     }))
 
-    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport, e.props.isExpanded)
+    return withPictures($, $.ui.resolve(e), await next(e), at, found, mode, e.viewport, e.props.isExpanded)
   })
 
   on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
@@ -333,7 +354,7 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport, e.props.isExpanded === true)
+    return withPictures($, $.ui.resolve(e), await next(e), placeOf(e), found, mode, e.viewport, e.props.isExpanded === true)
   })
 
   // Reads fold into one count line (`Read 2 files`); the pictures go under it.
@@ -356,7 +377,7 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    return withPictures($, $.ui.resolve(e), await next(e), e.requestId, found, mode, e.viewport)
+    return withPictures($, $.ui.resolve(e), await next(e), placeOf(e), found, mode, e.viewport)
   })
 
   // A group unfolded in place (a click on it in fullscreen) draws each call as a
@@ -378,7 +399,7 @@ export const register: Register = (on, options) => {
       return engine
     }
 
-    return withPictures($, $.ui.resolve(e), engine, e.requestId, found, mode, e.viewport)
+    return withPictures($, $.ui.resolve(e), engine, placeOf(e), found, mode, e.viewport)
   })
 
   // Image files a reply names (`out/cat.png`), found on disk: drawn under its text.
@@ -395,6 +416,7 @@ export const register: Register = (on, options) => {
     if (mode === 'off') {
       return next(e)
     }
+    await followRedraws($, e.requestId)
     const files = await mentionedFiles($, e.requestId, mentions)
     // A file not there (yet, or at all) takes no place; one still being read keeps its turn.
     const there = files.filter(one => one.picture !== null)
@@ -415,7 +437,7 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     const ui = $.ui.resolve(e)
-    const drawn = await withPictures($, ui, await next(e), e.requestId, found, mode, e.viewport)
+    const drawn = await withPictures($, ui, await next(e), placeOf(e), found, mode, e.viewport)
     if (more === 0) {
       return drawn
     }
@@ -430,6 +452,29 @@ export const register: Register = (on, options) => {
       </Box>
     )
   })
+}
+
+/** The row a drawing is for. Outside fullscreen nothing says what is on screen: every row counts as seen. */
+function placeOf(e: { requestId: string; viewport?: RenderViewport; props: { onScreen?: unknown } }): Place {
+  const { onScreen } = e.props
+
+  return { site: e.requestId, isOnScreen: onScreen === undefined ? e.viewport?.isFullscreen !== true : onScreen !== null }
+}
+
+/** Has the row drawing now drawn again by `redraw`. */
+async function followRedraws($: EngineInterface, site: string): Promise<void> {
+  await $.state.get({ ...redraws, id: rowKey(site) })
+}
+
+/** Draws those rows again, and no other. */
+async function redraw($: EngineInterface, sites: Iterable<string>): Promise<void> {
+  const ids = new Set([...sites].map(rowKey))
+  try {
+    await Promise.all([...ids].map(id => update($, { ...redraws, id }, count => (count ?? 0) + 1)))
+  } catch (error) {
+    trace($, `redraw: ${String(error)}`)
+    $.ui.invalidate('ui.render')
+  }
 }
 
 /**
@@ -460,6 +505,7 @@ async function mentionedFiles(
     let file = mentioned.get(key)
     if (file === undefined) {
       file = {
+        site: rowKey(site),
         path: resolved,
         format,
         version: undefined,
@@ -505,8 +551,8 @@ async function followMentions($: EngineInterface, files: readonly Mentioned[]): 
       }),
     )
     if (changed.includes(true)) {
-      releaseOldest()
-      $.ui.invalidate('ui.render')
+      const sites = files.filter((_, i) => changed[i]).map(file => file.site)
+      await redraw($, [...sites, ...releaseOldest()])
     }
   } catch (error) {
     trace($, `mentions: ${String(error)}`)
@@ -569,8 +615,7 @@ async function refreshMention($: EngineInterface, file: Mentioned): Promise<void
     // One still being written is followed on by the next look.
     const isSettled = await isWritten($, stat)
     Object.assign(file, { version, picture, checked: version, failures: 0, isSettled, isOutdated: false })
-    releaseOldest()
-    $.ui.invalidate('ui.render')
+    await redraw($, [file.site, ...releaseOldest()])
   } catch (error) {
     $.ui.log(`term-images: could not refresh the picture: ${briefly(error)}`)
   }
@@ -594,8 +639,9 @@ function contentsOf($: EngineInterface, { path, format }: Mentioned, version: st
   return bytes
 }
 
-/** Lets go of the oldest replies' pictures past MENTIONED_CHARACTERS: those replies draw none. */
-function releaseOldest(): void {
+/** Lets go of the oldest replies' pictures past MENTIONED_CHARACTERS: those replies, which it answers, draw none. */
+function releaseOldest(): string[] {
+  const released: string[] = []
   const kept = new Set<TermImagesPicture>()
   let characters = 0
   for (const file of [...mentioned.values()].reverse()) {
@@ -605,11 +651,14 @@ function releaseOldest(): void {
     if (characters + file.picture.data.length > MENTIONED_CHARACTERS) {
       file.picture = null
       file.isSettled = true
+      released.push(file.site)
       continue
     }
     characters += file.picture.data.length
     kept.add(file.picture)
   }
+
+  return released
 }
 
 async function readMentioned($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
@@ -661,7 +710,7 @@ async function withPictures(
   $: EngineInterface,
   ui: Elements['terminal'],
   engine: RenderElement,
-  site: string,
+  at: Place,
   found: readonly Found[],
   mode: 'image' | 'blocks',
   viewport: RenderViewport | undefined,
@@ -672,17 +721,18 @@ async function withPictures(
   const small = { columns: Math.min(config.maxColumns, width), rows: config.maxRows }
   // Large: the terminal's width, and most of its height.
   const large = { columns: width, rows: Math.max(config.maxRows, (viewport?.rows ?? 40) - 8) }
+  await followRedraws($, at.site)
   const expanded = await read($, expandedIds)
   const drawn = await Promise.all(
     found.map(async one => {
       const isPressed = expanded.includes(one.id)
       const size = isRowExpanded || isPressed ? large : small
       const contentId = one.version === undefined ? one.id : `${one.path}@${one.version}`
-      const picture = await drawPicture($, ui, site, one.id, contentId, one.picture, mode, size.columns, size.rows, viewport, found.length)
+      const picture = await drawPicture($, ui, at, one.id, contentId, one.picture, mode, size.columns, size.rows, viewport, found.length)
       const links = captionLinks(one)
       // A picture already drawn at its own size draws no larger: nothing to expand.
       // Its size is known once converted; the redraw after adds the link.
-      const png = normalized($, contentId, one.picture)
+      const png = normalized($, at, contentId, one.picture)
       const canGrow = png !== null && png !== undefined && !isSameBox(fit(png, small.columns, small.rows), fit(png, large.columns, large.rows))
       // Outside fullscreen the terminal reports no clicks: only a link to a file
       // stays, which a ctrl+click lets the terminal open itself.
@@ -864,7 +914,7 @@ async function savedCopy($: EngineInterface, one: Found): Promise<string> {
 async function drawPicture(
   $: EngineInterface,
   ui: Elements['terminal'],
-  site: string,
+  at: Place,
   id: string,
   contentId: string,
   picture: TermImagesPicture,
@@ -875,7 +925,7 @@ async function drawPicture(
   share: number,
 ): Promise<RenderElement> {
   const { Box: Frame, Image, Raster, Text } = ui
-  const png = normalized($, contentId, picture)
+  const png = normalized($, at, contentId, picture)
   if (png === undefined) {
     return <Text key={id} dimColor>[{picture.mediaType}: …]</Text>
   }
@@ -892,19 +942,17 @@ async function drawPicture(
     </Frame>
   )
   if (mode === 'image') {
-    // `share` pictures split the drawing's Image budget.
-    const budget = Math.floor((TREE_IMAGE_BYTES * 0.9) / Math.max(1, share))
-    const shown = scaled($, contentId, png, box, budget)
+    const shown = scaled($, at, contentId, png, box, share)
     if (shown === undefined) {
       return waiting
     }
     if (shown === null) {
       return <Text key={id} dimColor>{alt}</Text>
     }
-    probe($, site, id, { png: shown.data }, box, viewport)
+    probe($, at.site, id, { png: shown.data }, box, viewport)
     return <Image key={id} source={{ png: shown.data }} columns={box.columns} rows={box.rows} alt={alt} />
   }
-  const cells = rasterCells($, contentId, png, box)
+  const cells = rasterCells($, at, contentId, png, box)
   if (cells === undefined) {
     return waiting
   }
@@ -1033,7 +1081,7 @@ function isFileDrawn(one: TermImagesDraft, mode: Mode, isFileless: boolean): boo
 async function draftPicture(
   $: EngineInterface,
   ui: Elements['terminal'],
-  site: string,
+  at: Place,
   one: TermImagesDraft,
   box: Box,
   mode: 'image' | 'blocks',
@@ -1055,7 +1103,7 @@ async function draftPicture(
   if (isFileDrawn(one, mode, isFileless)) {
     const key = `draft-${one.n}`
     const source: ImageSource = { file: one.path, format: 'png' }
-    probe($, site, key, source, box, viewport)
+    probe($, at.site, key, source, box, viewport)
     return <Image key={key} source={source} columns={box.columns} rows={box.rows} alt={`[Image #${one.n}]`} />
   }
   // Another format, half blocks, or a terminal that cannot read the file: its bytes, converted.
@@ -1066,7 +1114,7 @@ async function draftPicture(
 
   const id = `draft:${one.path}`
 
-  return drawPicture($, ui, site, id, id, picture, mode, box.columns, box.rows, viewport, share)
+  return drawPicture($, ui, at, id, id, picture, mode, box.columns, box.rows, viewport, share)
 }
 
 function fileBytes($: EngineInterface, path: string, format: TermImagesFormat): Promise<TermImagesPicture | null> {
@@ -1125,9 +1173,10 @@ async function detect($: EngineInterface): Promise<Terminal> {
 
 async function promptImages(
   $: EngineInterface,
-  id: string,
+  at: Place,
   text: string,
 ): Promise<TermImagesPicture[]> {
+  const id = at.site
   const { value } = await $.state.get({ ...promptPictures, id: rowKey(id) })
   if (value !== undefined && value.length > 0) {
     return value
@@ -1139,9 +1188,11 @@ async function promptImages(
   if (!/\[Image/.test(text)) {
     return []
   }
+  await followRedraws($, id)
   // Not in the transcript (yet, or it cannot be read): looked for again a while later.
   const found = made(
     $,
+    at,
     `row:${id}`,
     () =>
       fromTranscript($, id).catch((error: unknown): TermImagesPicture[] => {
@@ -1181,20 +1232,42 @@ async function fromTranscript($: EngineInterface, id: string): Promise<TermImage
 
 /** The transcript's prompt row with images under `id` (or the id it is drawn under). */
 async function findRow($: EngineInterface, id: string): Promise<TranscriptRow | undefined> {
+  const rows = await transcriptRows($, 'uuid', rowKey(id))
+
+  return rows.find(row =>
+    typeof row.uuid === 'string' &&
+    rowKey(row.uuid) === rowKey(id) &&
+    topLevelImages(row.message?.content).length > 0,
+  )
+}
+
+/** The session's transcript rows with a `field` that starts with `value`. */
+async function transcriptRows($: EngineInterface, field: 'uuid' | 'tool_use_id', value: string): Promise<TranscriptRow[]> {
   const session = await $.session.id()
-  const { exitCode, stdout } = await $.process.run([await shellFor($), '-c', FIND_ROW, 'term-images', rowKey(id), session])
-  if (exitCode !== 0) {
+  const { exitCode, stdout } = await $.process.run([await shellFor($), '-c', FIND_ROW, 'term-images', value, session, field])
+
+  return exitCode === 0 ? stdout.split('\n').map(parseRow).filter(row => row !== undefined) : []
+}
+
+/**
+ * The picture `id` (`<tool_use_id>#<n>`, as `imagesIn` names it) as the
+ * transcript has it, not as its file is by now; undefined where it has none.
+ */
+async function resultPicture($: EngineInterface, id: string): Promise<TermImagesPicture | undefined> {
+  const [, call, n] = /^(.+)#(\d+)$/.exec(id) ?? []
+  if (call === undefined) {
     return undefined
   }
+  for (const row of await transcriptRows($, 'tool_use_id', call)) {
+    for (const output of [row.toolUseResult, row.message?.content]) {
+      const picture = imagesIn(output, call)[Number(n)]?.picture
+      if (picture !== undefined && isImageData(picture.data)) {
+        return picture
+      }
+    }
+  }
 
-  return stdout
-    .split('\n')
-    .map(parseRow)
-    .find(row =>
-      typeof row?.uuid === 'string' &&
-      rowKey(row.uuid) === rowKey(id) &&
-      topLevelImages(row.message?.content).length > 0,
-    )
+  return undefined
 }
 
 // The transcript draws a user row under an id derived from the stored row's:
@@ -1203,7 +1276,7 @@ function rowKey(id: string): string {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id.slice(0, 23) : id
 }
 
-type TranscriptRow = { uuid?: unknown; message?: { content?: unknown } }
+type TranscriptRow = { uuid?: unknown; message?: { content?: unknown }; toolUseResult?: unknown }
 
 function parseRow(line: string): TranscriptRow | undefined {
   try {
@@ -1289,7 +1362,6 @@ function asPicture(block: unknown): TermImagesPicture | undefined {
   return undefined
 }
 
-/** The picture as a PNG an `Image` takes: passed through, or converted and shrunk. */
 /** An error's first line, short enough to sit beside the picture it stopped. */
 function briefly(error: unknown): string {
   const text = (error instanceof Error ? error.message : String(error)).split('\n')[0]?.trim() ?? ''
@@ -1298,26 +1370,40 @@ function briefly(error: unknown): string {
 }
 
 /** The picture as a PNG an `Image` takes; null when it cannot be; undefined while it is made. */
-function normalized($: EngineInterface, id: string, picture: TermImagesPicture): Png | null | undefined {
+function normalized($: EngineInterface, at: Place, id: string, picture: TermImagesPicture): Png | null | undefined {
   // A PNG small enough passes through as it is: nothing to wait for.
   const size = pngSize(picture.data)
   if (size !== null && decodedSize(picture.data) <= MAX_PNG_BYTES) {
     return { data: picture.data, ...size }
   }
 
-  return made(
+  const png = made(
     $,
+    at,
     `png:${id}`,
-    () =>
-      toPng($, picture).catch((error: unknown) => {
+    async (): Promise<Png | typeof NEVER | null> => {
+      // Bytes that are no image: a long session's results may come without theirs.
+      const isImage = isImageData(picture.data)
+      const held = isImage ? picture : await resultPicture($, id).catch(() => undefined)
+      if (!isImage) {
+        const start = JSON.stringify(picture.data.slice(0, 60))
+        trace($, `no image data ${id}: ${picture.mediaType}, ${picture.data.length} characters, starts ${start}; ${held === undefined ? 'not in the transcript' : 'found in the transcript'}`)
+      }
+      try {
+        return await toPng($, held ?? picture)
+      } catch (error) {
         trace($, `png ${id}: ${String(error)}`)
-        failures.set(id, briefly(error))
-        return null
-      }),
+        failures.set(id, held === undefined ? 'its data is no image' : briefly(error))
+        return held === undefined ? NEVER : null
+      }
+    },
     value => value === null,
   )
+
+  return png === NEVER ? null : png
 }
 
+/** The picture as a PNG an `Image` takes: passed through, or converted and shrunk. */
 async function toPng($: EngineInterface, picture: TermImagesPicture): Promise<Png> {
   const size = pngSize(picture.data)
   if (size !== null && decodedSize(picture.data) <= MAX_PNG_BYTES) {
@@ -1336,21 +1422,38 @@ async function toPng($: EngineInterface, picture: TermImagesPicture): Promise<Pn
 }
 
 /**
- * The PNG shrunk to what `box` shows, and to `budget` base64 characters: a
- * drawing's Image sources together stay within what it may carry.
+ * The PNG shrunk to what `box` shows, and to its part of what one drawing's
+ * Image sources may carry together, which `share` pictures split.
+ *
+ * The parts are halves, quarters and so on, and a copy made for a larger part
+ * is drawn while it fits: a group growing call by call would otherwise have
+ * every picture made again for each one that joins.
  */
-function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: number): Png | null | undefined {
+function scaled($: EngineInterface, at: Place, id: string, png: Png, box: Box, share: number): Png | null | undefined {
   const needed = Math.max(box.columns * CELL_PIXELS.width, box.rows * CELL_PIXELS.height)
   const side = Math.ceil(needed / 64) * 64
   const longest = Math.max(png.width, png.height)
+  const keyOf = (parts: number): string => `fit:${id}@${side}/${parts}`
+  let parts = 1
+  while (parts < share) {
+    parts *= 2
+  }
+  const budget = Math.floor(TREE_IMAGE_CHARACTERS / parts)
   if (longest <= side && png.data.length <= budget) {
     return png
   }
+  for (let fewer = 1; fewer < parts; fewer *= 2) {
+    const larger = held(keyOf(fewer)) as Png | typeof NEVER | null | undefined
+    if (larger && larger !== NEVER && larger.data.length <= budget) {
+      return larger
+    }
+  }
 
-  return made(
+  const shown = made(
     $,
-    `fit:${id}@${side}/${budget}`,
-    async (): Promise<Png | null> => {
+    at,
+    keyOf(parts),
+    async (): Promise<Png | typeof NEVER | null> => {
       let target = Math.min(side, longest)
       for (let tries = 0; tries < 5; tries += 1) {
         try {
@@ -1367,15 +1470,18 @@ function scaled($: EngineInterface, id: string, png: Png, box: Box, budget: numb
       }
       trace($, `scale ${id}: still over ${budget} characters`)
 
-      return null
+      return NEVER
     },
     value => value === null,
   )
+
+  return shown === NEVER ? null : shown
 }
 
-function rasterCells($: EngineInterface, id: string, png: Png, box: Box): string | null | undefined {
+function rasterCells($: EngineInterface, at: Place, id: string, png: Png, box: Box): string | null | undefined {
   return made(
     $,
+    at,
     `cells:${id}@${box.columns}x${box.rows}`,
     async (): Promise<string | null> => {
       try {
@@ -1398,53 +1504,110 @@ function rasterCells($: EngineInterface, id: string, png: Png, box: Box): string
  *
  * The work starts from a timer, outside the drawing that asks: the engine drops
  * a drawing when its input changes (a tool group finishing, a resize), and that
- * aborts any process the drawing started. Once made, the rows are drawn again.
- * A result `isFailed` calls a failure is tried again RETRY_MS later, up to
- * MAX_RETRIES times.
+ * aborts any process the drawing started. Once made, the rows that asked are
+ * drawn again. A result `isFailed` calls a failure is tried again RETRY_MS
+ * later, up to MAX_RETRIES times.
  */
-function made<T>($: EngineInterface, key: string, make: () => Promise<T>, isFailed: (value: T) => boolean): T | undefined {
+function made<T>($: EngineInterface, at: Place, key: string, make: () => Promise<T>, isFailed: (value: T) => boolean): T | undefined {
   if (madeValues.has(key)) {
-    return madeValues.get(key) as T
+    return held(key) as T
   }
-  if (!making.has(key)) {
-    making.add(key)
-    $.clock.after(0, () => {
-      void make()
-        .then(value => {
-          madeValues.set(key, value)
-          for (const oldest of madeValues.keys()) {
-            if (madeValues.size <= MADE_ENTRIES) {
-              break
-            }
-            madeValues.delete(oldest)
-          }
-          if (isFailed(value)) {
-            retryLater($, key)
-          } else {
-            retries.delete(key)
-          }
-        })
-        .catch((error: unknown) => trace($, `${key}: ${String(error)}`))
-        .finally(() => {
-          making.delete(key)
-          $.ui.invalidate('ui.render')
-        })
-    })
+  const asked = work.get(key)
+  if (asked !== undefined) {
+    asked.sites.add(at.site)
+    asked.isOnScreen = at.isOnScreen
+    return undefined
   }
+  const sites = new Set([at.site])
+  const run = async (): Promise<void> => {
+    try {
+      const value = await make()
+      keep(key, value)
+      if (isFailed(value)) {
+        retryLater($, key, sites)
+      } else {
+        retries.delete(key)
+      }
+    } catch (error) {
+      trace($, `${key}: ${String(error)}`)
+    } finally {
+      work.delete(key)
+      void redraw($, sites)
+    }
+  }
+  work.set(key, { sites, isOnScreen: at.isOnScreen, isRunning: false, run })
+  $.clock.after(0, startWork)
 
   return undefined
 }
 
+/** Starts what there is room for, the rows on screen first. */
+function startWork(): void {
+  for (;;) {
+    const all = [...work.values()]
+    const running = all.filter(one => one.isRunning).length
+    const next =
+      (running < MAX_RUNNING ? all.find(one => !one.isRunning && one.isOnScreen) : undefined) ??
+      (running < MAX_RUNNING_UNSEEN ? all.find(one => !one.isRunning) : undefined)
+    if (next === undefined) {
+      return
+    }
+    next.isRunning = true
+    void next.run().finally(startWork)
+  }
+}
+
+/** The made value under `key`, now the last to be let go of. */
+function held(key: string): unknown {
+  const value = madeValues.get(key)
+  if (value !== undefined) {
+    madeValues.delete(key)
+    madeValues.set(key, value)
+  }
+
+  return value
+}
+
+/** Keeps a made value, letting go of the longest unused past MADE_CHARACTERS. */
+function keep(key: string, value: unknown): void {
+  forget(key)
+  madeValues.set(key, value)
+  madeCharacters += charactersIn(value)
+  for (const oldest of madeValues.keys()) {
+    if (madeCharacters <= MADE_CHARACTERS || oldest === key) {
+      break
+    }
+    forget(oldest)
+  }
+}
+
+function forget(key: string): void {
+  madeCharacters -= charactersIn(madeValues.get(key))
+  madeValues.delete(key)
+}
+
+/** The base64 a made value holds: a string, a picture, or a row's pictures. */
+function charactersIn(value: unknown): number {
+  if (typeof value === 'string') {
+    return value.length
+  }
+  if (Array.isArray(value)) {
+    return value.reduce<number>((sum, one) => sum + charactersIn(one), 0)
+  }
+
+  return value !== null && typeof value === 'object' && 'data' in value ? charactersIn(value.data) : 0
+}
+
 /** Forgets a failed result a while later, so a drawing after that makes it again. */
-function retryLater($: EngineInterface, key: string): void {
+function retryLater($: EngineInterface, key: string, sites: ReadonlySet<string>): void {
   const tried = retries.get(key) ?? 0
   if (tried >= MAX_RETRIES) {
     return
   }
   retries.set(key, tried + 1)
   $.clock.after(RETRY_MS, () => {
-    madeValues.delete(key)
-    $.ui.invalidate('ui.render')
+    forget(key)
+    void redraw($, sites)
   })
 }
 

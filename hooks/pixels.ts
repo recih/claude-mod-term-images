@@ -42,6 +42,11 @@ export function pngSize(base64: string): Size | null {
   return width > 0 && height > 0 ? { width, height } : null
 }
 
+/** Whether base64 starts as a PNG, JPEG, GIF or WebP does. */
+export function isImageData(base64: string): boolean {
+  return /^(?:iVBORw0KGgo|\/9j\/|R0lGOD|UklGR)/.test(base64)
+}
+
 /** The box of cells a picture of `size` fills, its aspect kept, within the limits. */
 export function fit(size: Size, maxColumns: number, maxRows: number): Box {
   const ratio = size.height / size.width
